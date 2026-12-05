@@ -372,6 +372,7 @@ impl BatteryProvider for MchoseHeadsetProvider {
                     } else {
                         None
                     },
+                    voltage_mv: None,
                 });
             } else {
                 readings.push(DeviceReading {
@@ -388,6 +389,7 @@ impl BatteryProvider for MchoseHeadsetProvider {
                     last_seen: Local::now(),
                     approximate: false,
                     detail: Some("接收器在线，耳机未开机/未连接".to_string()),
+                    voltage_mv: None,
                 });
             }
         }

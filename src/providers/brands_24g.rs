@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use chrono::Local;
 
+use crate::battery_curve::{BatteryChemistry, VoltageUnit, normalize_to_mv, voltage_mv_to_percent};
 use crate::model::{ConnectionType, DeviceKind, DeviceReading, PowerState};
 use crate::providers::{BatteryProvider, ProviderContext};
 use crate::transport::hid::{HidDeviceInfo, HidHandle};
@@ -34,36 +35,9 @@ pub fn build_hidpp_request(slot: u8, feat_idx: u8, func: u8, params: &[u8]) -> [
 }
 
 pub fn hidpp_voltage_to_percent(mv: u16) -> u8 {
-    // Standard 1-cell LiPo discharge curve (4.20V -> 3.50V)
-    const CURVE: &[(u16, u8)] = &[
-        (4186, 100),
-        (4067, 90),
-        (3989, 80),
-        (3922, 70),
-        (3859, 60),
-        (3807, 50),
-        (3761, 40),
-        (3722, 30),
-        (3682, 20),
-        (3620, 10),
-        (3500, 0),
-    ];
-    if mv >= CURVE[0].0 {
-        return 100;
-    }
-    if mv <= CURVE[CURVE.len() - 1].0 {
-        return 0;
-    }
-    for w in CURVE.windows(2) {
-        let (v_hi, p_hi) = w[0];
-        let (v_lo, p_lo) = w[1];
-        if mv <= v_hi && mv >= v_lo {
-            let num = (mv - v_lo) as u32 * (p_hi - p_lo) as u32;
-            let den = (v_hi - v_lo) as u32;
-            return (p_lo as u32 + num / den).min(100) as u8;
-        }
-    }
-    50
+    voltage_mv_to_percent(mv, BatteryChemistry::LiPo1S, false, None, None)
+        .map(|(p, _)| p)
+        .unwrap_or(50)
 }
 
 pub fn parse_hidpp_1004_or_1000(params: &[u8]) -> Option<(u8, PowerState)> {
@@ -119,6 +93,55 @@ fn hidpp_find_feature(handle: &HidHandle, slot: u8, feature_id: u16) -> Option<u
     Some(resp[4])
 }
 
+fn hidpp10_exchange(handle: &HidHandle, slot: u8, reg: u8) -> Option<Vec<u8>> {
+    let req = [0x10u8, slot, 0x81, reg, 0x00, 0x00, 0x00];
+    handle
+        .write_and_read_queued(&req, 7, 220, 4, |pkt| {
+            pkt.len() >= 7 && pkt[0] == 0x10 && pkt[1] == slot && pkt[3] == reg
+        })
+        .ok()
+        .flatten()
+}
+
+fn parse_hidpp10_battery(reg: u8, pkt: &[u8]) -> Option<(u8, PowerState, bool)> {
+    if pkt.len() < 7 {
+        return None;
+    }
+    if reg == 0x0D {
+        // Battery Mileage register: pkt[4] = pct 0..=100, pkt[6] = charge status
+        let pct = pkt[4];
+        if pct > 100 {
+            return None;
+        }
+        let state = match pkt[6] {
+            0x01..=0x04 => PowerState::Charging,
+            _ if pct == 100 => PowerState::Full,
+            _ => PowerState::Discharging,
+        };
+        return Some((pct, state, false));
+    }
+    if reg == 0x07 {
+        // Legacy Battery Status register: pkt[4] = discrete bar (1/3/5/7) or 0..100
+        let lvl = pkt[4];
+        let chg = pkt[5];
+        let state = match chg {
+            0x21..=0x26 => PowerState::Charging,
+            0x20 => PowerState::Full,
+            _ => PowerState::Discharging,
+        };
+        let (pct, approx) = match lvl {
+            1 => (5, true),
+            3 => (20, true),
+            5 => (55, true),
+            7 => (90, true),
+            v if v <= 100 => (v, false),
+            _ => return None,
+        };
+        return Some((pct, state, approx));
+    }
+    None
+}
+
 fn poll_logitech(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<DeviceReading> {
     let mut out = Vec::new();
     let mut seen_paths = Vec::new();
@@ -155,24 +178,39 @@ fn poll_logitech(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<D
             let Some(ping) = hidpp_exchange(&handle, slot, 0x00, 0x01, &[0, 0, 0x5A]) else {
                 continue;
             };
+            let mut battery: Option<(u8, PowerState, Option<u16>, bool)> = None;
             if is_hidpp_error(&ping) {
-                continue;
+                // HID++ 1.0 fallback (short 0x10 register 0x0D mileage -> 0x07 status)
+                if ping.len() >= 3 && ping[2] == 0x8F {
+                    if let Some(resp) = hidpp10_exchange(&handle, slot, 0x0D)
+                        && let Some((p, st, approx)) = parse_hidpp10_battery(0x0D, &resp)
+                    {
+                        battery = Some((p, st, None, approx));
+                    } else if let Some(resp) = hidpp10_exchange(&handle, slot, 0x07)
+                        && let Some((p, st, approx)) = parse_hidpp10_battery(0x07, &resp)
+                    {
+                        battery = Some((p, st, None, approx));
+                    }
+                }
+                if battery.is_none() {
+                    continue;
+                }
             }
-
-            let mut battery: Option<(u8, PowerState)> = None;
             // Try 0x1004 (Unified Battery) -> 0x1000 (Battery Status) -> 0x1001 (Voltage) -> 0x1F20 (ADC)
             if let Some(idx) = hidpp_find_feature(&handle, slot, 0x1004)
                 && let Some(resp) = hidpp_exchange(&handle, slot, idx, 0x01, &[])
                 && !is_hidpp_error(&resp)
+                && let Some((p, st)) = parse_hidpp_1004_or_1000(&resp[4..])
             {
-                battery = parse_hidpp_1004_or_1000(&resp[4..]);
+                battery = Some((p, st, None, false));
             }
             if battery.is_none()
                 && let Some(idx) = hidpp_find_feature(&handle, slot, 0x1000)
                 && let Some(resp) = hidpp_exchange(&handle, slot, idx, 0x00, &[])
                 && !is_hidpp_error(&resp)
+                && let Some((p, st)) = parse_hidpp_1004_or_1000(&resp[4..])
             {
-                battery = parse_hidpp_1004_or_1000(&resp[4..]);
+                battery = Some((p, st, None, false));
             }
             if battery.is_none()
                 && let Some(idx) = hidpp_find_feature(&handle, slot, 0x1001)
@@ -190,6 +228,8 @@ fn poll_logitech(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<D
                     } else {
                         PowerState::Discharging
                     },
+                    Some(mv),
+                    true,
                 ));
             }
             if battery.is_none()
@@ -207,10 +247,12 @@ fn poll_logitech(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<D
                     } else {
                         PowerState::Discharging
                     },
+                    Some(mv),
+                    true,
                 ));
             }
 
-            let Some((pct, st)) = battery else {
+            let Some((pct, st, voltage_mv, approximate)) = battery else {
                 continue;
             };
 
@@ -278,8 +320,9 @@ fn poll_logitech(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<D
                 vid_pid: Some((VID_LOGITECH, d.product_id)),
                 mac_address: None,
                 last_seen: Local::now(),
-                approximate: false,
+                approximate,
                 detail: None,
+                voltage_mv,
             });
         }
     }
@@ -399,6 +442,7 @@ fn poll_razer(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<Devi
                     last_seen: Local::now(),
                     approximate: false,
                     detail: None,
+                    voltage_mv: None,
                 });
                 break;
             }
@@ -455,15 +499,29 @@ pub fn build_compx_power_request() -> [u8; 17] {
     pkt
 }
 
-pub fn parse_compx_power_reply(resp: &[u8]) -> Option<(u8, bool)> {
+pub fn parse_compx_power_reply_with_voltage(
+    resp: &[u8],
+) -> Option<(u8, bool, Option<u16>, bool)> {
     if resp.len() < 10 || resp[0] != 0x08 || resp[1] != 0x04 {
         return None;
     }
+    let chg = resp[7] != 0;
+    let raw_mv = u16::from_be_bytes([resp[8], resp[9]]);
+    let voltage_mv = (2800..=4500).contains(&raw_mv).then_some(raw_mv);
     let level = resp[6];
-    if level > 100 {
-        return None;
+    if (1..=100).contains(&level) {
+        return Some((level, chg, voltage_mv, false));
     }
-    Some((level, resp[7] != 0))
+    if let Some(mv) = voltage_mv
+        && let Some((pct, _)) =
+            voltage_mv_to_percent(mv, BatteryChemistry::LiPo1S, chg, None, None)
+    {
+        return Some((pct, chg, Some(mv), true));
+    }
+    if level == 0 {
+        return Some((0, chg, voltage_mv, false));
+    }
+    None
 }
 
 fn poll_steelseries(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<DeviceReading> {
@@ -506,6 +564,7 @@ fn poll_steelseries(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Ve
                 last_seen: Local::now(),
                 approximate: false,
                 detail: None,
+                voltage_mv: None,
             });
         }
     }
@@ -572,6 +631,7 @@ fn poll_hyperx(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<Dev
                 last_seen: Local::now(),
                 approximate: false,
                 detail: None,
+                voltage_mv: None,
             });
         }
     }
@@ -621,6 +681,7 @@ fn poll_corsair(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<De
                         last_seen: Local::now(),
                         approximate: false,
                         detail: None,
+                        voltage_mv: None,
                     });
                 }
             }
@@ -660,6 +721,7 @@ fn poll_corsair(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<De
                         last_seen: Local::now(),
                         approximate: false,
                         detail: None,
+                        voltage_mv: None,
                     });
                 }
             }
@@ -685,15 +747,15 @@ fn poll_compx_mice(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec
         let req = build_compx_power_request();
         let in_len = (d.input_report_len as usize).max(17);
         if let Ok(Some(pkt)) =
-            handle.write_and_read_queued(&req, in_len, 300, 4, |p| parse_compx_power_reply(p).is_some())
-            && let Some((pct, chg)) = parse_compx_power_reply(&pkt)
+            handle.write_and_read_queued(&req, in_len, 300, 4, |p| parse_compx_power_reply_with_voltage(p).is_some())
+            && let Some((pct, chg, voltage_mv, approximate)) = parse_compx_power_reply_with_voltage(&pkt)
         {
             let name = if d.product.trim().is_empty() {
                 format!("CompX 无线鼠标 ({:04X}:{:04X})", d.vendor_id, d.product_id)
             } else {
                 d.product.trim().to_string()
             };
-            diag.push(format!("[compx] {:04X}:{:04X} '{name}' -> {pct}% chg={chg}", d.vendor_id, d.product_id));
+            diag.push(format!("[compx] {:04X}:{:04X} '{name}' -> {pct}% chg={chg} mv={voltage_mv:?}", d.vendor_id, d.product_id));
             out.push(DeviceReading {
                 id: format!("compx:{:04x}:{:04x}", d.vendor_id, d.product_id),
                 name,
@@ -718,9 +780,186 @@ fn poll_compx_mice(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec
                 vid_pid: Some((d.vendor_id, d.product_id)),
                 mac_address: None,
                 last_seen: Local::now(),
-                approximate: false,
+                approximate,
                 detail: None,
+                voltage_mv,
             });
+        }
+    }
+    out
+}
+
+fn poll_rongyuan_mice(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<DeviceReading> {
+    let mut grouped: BTreeMap<(u16, u16), Vec<&HidDeviceInfo>> = BTreeMap::new();
+    for d in hid_devices {
+        if !matches!(d.usage_page, 0xFF01 | 0xFFFF) || d.output_report_len < 16 {
+            continue;
+        }
+        if matches!(
+            d.vendor_id,
+            VID_LOGITECH
+                | VID_RAZER
+                | VID_STEELSERIES
+                | VID_HYPERX_HP
+                | VID_HYPERX_KINGSTON
+                | VID_CORSAIR
+                | 0x5253
+                | 0x3837
+                | 0x291D
+                | 0xA8A5
+                | 0x2023
+                | 0x3537
+                | 0x260D
+                | 0x37D7
+        ) {
+            continue;
+        }
+        let prod_lower = d.product.to_ascii_lowercase();
+        let is_known_rongyuan_vid = matches!(
+            d.vendor_id,
+            0x3554 | 0x1EA7 | 0x248A | 0x25A7 | 0x1D57 | 0x3151 | 0x3367
+        );
+        let is_known_brand_name = [
+            "attack shark",
+            "ajazz",
+            "delux",
+            "eweadn",
+            "fantech",
+            "dareu",
+            "rawm",
+            "rongyuan",
+        ]
+        .iter()
+        .any(|k| prod_lower.contains(k));
+        if !is_known_rongyuan_vid && !is_known_brand_name {
+            continue;
+        }
+        grouped.entry((d.vendor_id, d.product_id)).or_default().push(d);
+    }
+
+    let mut out = Vec::new();
+    for ((vid, pid), cols) in grouped {
+        for col in cols {
+            let Ok(handle) = HidHandle::open(&col.path, true) else {
+                continue;
+            };
+            let out_len = (col.output_report_len as usize).max(16);
+            let in_len = (col.input_report_len as usize).max(out_len);
+            let mut req = vec![0u8; out_len];
+            req[0] = 0x07;
+            req[1] = 0x03;
+            if let Ok(Some(pkt)) = handle.write_and_read_queued(&req, in_len, 280, 4, |p| {
+                p.len() >= 6 && p[0] == 0x07 && p[1] == 0x03 && (1..=100).contains(&p[4])
+            }) {
+                let pct = pkt[4];
+                let chg = pkt[5] != 0;
+                let name = if col.product.trim().is_empty() {
+                    format!("无线鼠标 ({vid:04X}:{pid:04X})")
+                } else {
+                    col.product.trim().to_string()
+                };
+                diag.push(format!("[rongyuan] {vid:04X}:{pid:04X} '{name}' -> {pct}% chg={chg}"));
+                out.push(DeviceReading {
+                    id: format!("rongyuan:{vid:04x}:{pid:04x}"),
+                    name,
+                    brand: (!col.manufacturer.trim().is_empty())
+                        .then(|| col.manufacturer.trim().to_string()),
+                    kind: DeviceKind::Mouse,
+                    connection: if chg {
+                        ConnectionType::Wired
+                    } else {
+                        ConnectionType::Dongle24G
+                    },
+                    battery_percent: Some(pct),
+                    power_state: if chg {
+                        PowerState::Charging
+                    } else {
+                        PowerState::Discharging
+                    },
+                    provider: "rongyuan_hid".to_string(),
+                    vid_pid: Some((vid, pid)),
+                    mac_address: None,
+                    last_seen: Local::now(),
+                    approximate: false,
+                    detail: None,
+                    voltage_mv: None,
+                });
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn poll_qmk_via_keyboards(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<DeviceReading> {
+    let mut out = Vec::new();
+    for d in hid_devices {
+        if d.usage_page != 0xFF60
+            || d.usage != 0x0061
+            || d.output_report_len < 32
+            || d.input_report_len < 32
+        {
+            continue;
+        }
+        let Ok(handle) = HidHandle::open(&d.path, true) else {
+            continue;
+        };
+        let out_len = d.output_report_len as usize;
+        let in_len = d.input_report_len as usize;
+        let p_off = usize::from(out_len > 32);
+
+        let mut ver_req = vec![0u8; out_len];
+        ver_req[p_off] = 0x01;
+        let Ok(Some(ver_resp)) = handle.write_and_read_queued(&ver_req, in_len, 220, 3, |p| {
+            p.len() >= p_off + 3 && p[p_off] == 0x01
+        }) else {
+            continue;
+        };
+        let via_ver = u16::from_be_bytes([ver_resp[p_off + 1], ver_resp[p_off + 2]]);
+        if via_ver == 0 {
+            continue;
+        }
+
+        let mut bat_req = vec![0u8; out_len];
+        bat_req[p_off] = 0x08;
+        bat_req[p_off + 1] = 0x00;
+        bat_req[p_off + 2] = 0x00;
+        if let Ok(Some(resp)) = handle.write_and_read_queued(&bat_req, in_len, 240, 3, |p| {
+            p.len() >= p_off + 4 && p[p_off] == 0x08 && p[p_off + 1] == 0x00
+        }) {
+            let val = resp[p_off + 3];
+            if (1..=100).contains(&val) {
+                let name = if d.product.trim().is_empty() {
+                    format!("QMK/VIA 无线键盘 ({:04X}:{:04X})", d.vendor_id, d.product_id)
+                } else {
+                    d.product.trim().to_string()
+                };
+                diag.push(format!(
+                    "[qmk-via] {:04X}:{:04X} via=v{via_ver} '{name}' -> {val}%",
+                    d.vendor_id, d.product_id
+                ));
+                out.push(DeviceReading {
+                    id: format!("qmk:{:04x}:{:04x}", d.vendor_id, d.product_id),
+                    name,
+                    brand: (!d.manufacturer.trim().is_empty())
+                        .then(|| d.manufacturer.trim().to_string()),
+                    kind: DeviceKind::Keyboard,
+                    connection: ConnectionType::Dongle24G,
+                    battery_percent: Some(val),
+                    power_state: if val == 100 {
+                        PowerState::Full
+                    } else {
+                        PowerState::Discharging
+                    },
+                    provider: "qmk_via_hid".to_string(),
+                    vid_pid: Some((d.vendor_id, d.product_id)),
+                    mac_address: None,
+                    last_seen: Local::now(),
+                    approximate: false,
+                    detail: None,
+                    voltage_mv: None,
+                });
+            }
         }
     }
     out
@@ -733,7 +972,7 @@ fn poll_generic_hid_battery(
 ) -> Vec<DeviceReading> {
     use windows::Win32::Devices::HumanInterfaceDevice::{
         HIDP_VALUE_CAPS, HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_Feature,
-        HidP_GetUsageValue, HidP_GetValueCaps, PHIDP_PREPARSED_DATA,
+        HidP_GetUsageValue, HidP_GetValueCaps, HidP_Input, PHIDP_PREPARSED_DATA,
     };
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
@@ -741,10 +980,18 @@ fn poll_generic_hid_battery(
     };
     use windows::core::PCWSTR;
 
+    #[derive(Clone, Copy)]
+    enum CapTarget {
+        Percent { rid: u8, up: u16, u: u16, lmax: i32, is_input: bool },
+        Voltage { rid: u8, up: u16, u: u16, is_input: bool },
+    }
+
     let mut out = Vec::new();
     for d in hid_devices {
         // Usage Page 0x0084 (Power Device) or 0x0085 (Battery System)
-        if !matches!(d.usage_page, 0x0084 | 0x0085) || d.feature_report_len == 0 {
+        if !matches!(d.usage_page, 0x0084 | 0x0085)
+            || (d.feature_report_len == 0 && d.input_report_len == 0)
+        {
             continue;
         }
         let mut wide: Vec<u16> = d.path.encode_utf16().collect();
@@ -764,53 +1011,126 @@ fn poll_generic_hid_battery(
             continue;
         };
         let mut ppd = PHIDP_PREPARSED_DATA::default();
-        let mut found_cap = None;
+        let mut found_cap: Option<CapTarget> = None;
         unsafe {
             if HidD_GetPreparsedData(h, &mut ppd) {
-                let mut count = 32u16;
-                let mut caps = vec![HIDP_VALUE_CAPS::default(); count as usize];
-                if HidP_GetValueCaps(HidP_Feature, caps.as_mut_ptr(), &mut count, ppd).0 >= 0 {
-                    caps.truncate(count as usize);
-                    // Battery System (0x85) RemainingCapacity (0x66) or RelativeStateOfCharge (0x65)
-                    for c in &caps {
-                        if c.UsagePage == 0x0085 && matches!(c.Anonymous.NotRange.Usage, 0x0065 | 0x0066) {
-                            found_cap = Some((c.ReportID, c.UsagePage, c.Anonymous.NotRange.Usage, c.LogicalMax));
-                            break;
+                for (rep_type, is_input) in [(HidP_Feature, false), (HidP_Input, true)] {
+                    if found_cap.is_some() {
+                        break;
+                    }
+                    let mut count = 32u16;
+                    let mut caps = vec![HIDP_VALUE_CAPS::default(); count as usize];
+                    if HidP_GetValueCaps(rep_type, caps.as_mut_ptr(), &mut count, ppd).0 >= 0 {
+                        caps.truncate(count as usize);
+                        for c in &caps {
+                            if c.UsagePage == 0x0085
+                                && matches!(c.Anonymous.NotRange.Usage, 0x0065 | 0x0066)
+                            {
+                                found_cap = Some(CapTarget::Percent {
+                                    rid: c.ReportID,
+                                    up: c.UsagePage,
+                                    u: c.Anonymous.NotRange.Usage,
+                                    lmax: c.LogicalMax,
+                                    is_input,
+                                });
+                                break;
+                            }
+                        }
+                        if found_cap.is_none() {
+                            for c in &caps {
+                                if c.UsagePage == 0x0084 && c.Anonymous.NotRange.Usage == 0x0030 {
+                                    found_cap = Some(CapTarget::Voltage {
+                                        rid: c.ReportID,
+                                        up: c.UsagePage,
+                                        u: c.Anonymous.NotRange.Usage,
+                                        is_input,
+                                    });
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
-                if let Some((rid, up, u, lmax)) = found_cap
-                    && let Ok(io_h) = HidHandle::open(&d.path, false)
-                    && let Ok(report) = io_h.get_feature(rid, d.feature_report_len as usize)
-                {
-                    let mut val = 0u32;
-                    if HidP_GetUsageValue(HidP_Feature, up, None, u, &mut val, ppd, &report).0 >= 0 {
-                        let pct = if lmax > 0 && lmax != 100 {
-                            ((val as f64 / lmax as f64) * 100.0).round().clamp(0.0, 100.0) as u8
-                        } else {
-                            (val as u8).min(100)
-                        };
-                        let name = if d.product.trim().is_empty() {
-                            format!("HID 电池设备 ({:04X}:{:04X})", d.vendor_id, d.product_id)
-                        } else {
-                            d.product.trim().to_string()
-                        };
-                        diag.push(format!("[hid-battery] {:04X}:{:04X} '{name}' -> {pct}%", d.vendor_id, d.product_id));
-                        out.push(DeviceReading {
-                            id: format!("hidbat:{:04x}:{:04x}", d.vendor_id, d.product_id),
-                            name,
-                            brand: None,
-                            kind: DeviceKind::Other,
-                            connection: ConnectionType::Dongle24G,
-                            battery_percent: Some(pct),
-                            power_state: PowerState::Discharging,
-                            provider: "hid_battery".to_string(),
-                            vid_pid: Some((d.vendor_id, d.product_id)),
-                            mac_address: None,
-                            last_seen: Local::now(),
-                            approximate: false,
-                            detail: None,
-                        });
+                if let Some(target) = found_cap {
+                    let (rid, up, u, is_input) = match target {
+                        CapTarget::Percent { rid, up, u, is_input, .. }
+                        | CapTarget::Voltage { rid, up, u, is_input } => (rid, up, u, is_input),
+                    };
+                    let report_opt = if is_input {
+                        HidHandle::open_read_only(&d.path, true)
+                            .ok()
+                            .and_then(|io_h| {
+                                io_h.read_overlapped((d.input_report_len as usize).max(8), 160)
+                                    .ok()
+                                    .flatten()
+                            })
+                    } else if d.feature_report_len > 0 {
+                        HidHandle::open(&d.path, false)
+                            .ok()
+                            .and_then(|io_h| io_h.get_feature(rid, d.feature_report_len as usize).ok())
+                    } else {
+                        None
+                    };
+                    if let Some(report) = report_opt {
+                        let rep_type = if is_input { HidP_Input } else { HidP_Feature };
+                        let mut val = 0u32;
+                        if HidP_GetUsageValue(rep_type, up, None, u, &mut val, ppd, &report).0 >= 0
+                        {
+                            let (pct_opt, voltage_mv, approx) = match target {
+                                CapTarget::Percent { lmax, .. } => {
+                                    let pct = if lmax > 0 && lmax != 100 {
+                                        ((val as f64 / lmax as f64) * 100.0)
+                                            .round()
+                                            .clamp(0.0, 100.0) as u8
+                                    } else {
+                                        (val as u8).min(100)
+                                    };
+                                    (Some(pct), None, false)
+                                }
+                                CapTarget::Voltage { .. } => {
+                                    if let Some(mv) = normalize_to_mv(val, VoltageUnit::Auto)
+                                        && let Some((pct, _)) = voltage_mv_to_percent(
+                                            mv,
+                                            BatteryChemistry::Auto,
+                                            false,
+                                            None,
+                                            None,
+                                        )
+                                    {
+                                        (Some(pct), Some(mv), true)
+                                    } else {
+                                        (None, None, false)
+                                    }
+                                }
+                            };
+                            if let Some(pct) = pct_opt {
+                                let name = if d.product.trim().is_empty() {
+                                    format!("HID 电池设备 ({:04X}:{:04X})", d.vendor_id, d.product_id)
+                                } else {
+                                    d.product.trim().to_string()
+                                };
+                                diag.push(format!(
+                                    "[hid-battery] {:04X}:{:04X} '{name}' -> {pct}% mv={voltage_mv:?}",
+                                    d.vendor_id, d.product_id
+                                ));
+                                out.push(DeviceReading {
+                                    id: format!("hidbat:{:04x}:{:04x}", d.vendor_id, d.product_id),
+                                    name,
+                                    brand: None,
+                                    kind: DeviceKind::Other,
+                                    connection: ConnectionType::Dongle24G,
+                                    battery_percent: Some(pct),
+                                    power_state: PowerState::Discharging,
+                                    provider: "hid_battery".to_string(),
+                                    vid_pid: Some((d.vendor_id, d.product_id)),
+                                    mac_address: None,
+                                    last_seen: Local::now(),
+                                    approximate: approx,
+                                    detail: None,
+                                    voltage_mv,
+                                });
+                            }
+                        }
                     }
                 }
                 let _ = HidD_FreePreparsedData(ppd);
@@ -839,6 +1159,8 @@ impl BatteryProvider for Brands24GProvider {
         out.extend(poll_hyperx(ctx.hid_devices, diag));
         out.extend(poll_corsair(ctx.hid_devices, diag));
         out.extend(poll_compx_mice(ctx.hid_devices, diag));
+        out.extend(poll_rongyuan_mice(ctx.hid_devices, diag));
+        out.extend(poll_qmk_via_keyboards(ctx.hid_devices, diag));
         out.extend(poll_generic_hid_battery(ctx.hid_devices, diag));
         out
     }
@@ -880,6 +1202,16 @@ mod tests {
         assert_eq!(sum, 0x55);
 
         let cx_reply = [0x08, 0x04, 0, 0, 0, 0, 73, 1, 0, 0];
-        assert_eq!(parse_compx_power_reply(&cx_reply), Some((73, true)));
+        assert_eq!(
+            parse_compx_power_reply_with_voltage(&cx_reply),
+            Some((73, true, None, false))
+        );
+        let mut cx_volt_reply = [0x08, 0x04, 0, 0, 0, 0, 0, 0, 0x0E, 0xDF];
+        let v_res = parse_compx_power_reply_with_voltage(&cx_volt_reply).unwrap();
+        assert_eq!(v_res.0, 50);
+        assert_eq!(v_res.2, Some(3807));
+        assert!(v_res.3);
+        cx_volt_reply[7] = 1;
+        assert!(parse_compx_power_reply_with_voltage(&cx_volt_reply).unwrap().1);
     }
 }

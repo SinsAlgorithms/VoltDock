@@ -1,6 +1,7 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 mod assets;
+mod battery_curve;
 mod config;
 mod manager;
 mod model;
@@ -22,10 +23,14 @@ use crate::platform_win::{
     default_widget_position, get_monitor_work_area_for_point, get_scale_factor_for_point,
     wake_existing_instance, write_cli_output,
 };
+use crate::plugins::probe_profiles::run_auto_fingerprint_probe;
+use crate::plugins::registry::sync_community_registry;
 use crate::plugins::runner::{
     ensure_plugins_dir_and_examples, load_all_plugins, load_plugin_file, plugin_search_dirs,
 };
-use crate::plugins::scanner::run_device_scan;
+use crate::plugins::scanner::{
+    build_sanitized_diagnostic_bundle, run_device_scan, save_diagnostic_bundle,
+};
 use crate::ui::widget::{BatteryWidget, CARD_WIDTH, DemoOptions, SCANNER_WIDTH};
 
 fn print_help() {
@@ -37,7 +42,10 @@ VoltDock - 无线外设电量桌面小组件 (2.4GHz + 蓝牙 + 插件化扩展)
   voltdock --probe               扫描并打印当前所有检测到的设备电量及诊断日志
   voltdock --probe-json          以 JSON 格式输出探测结果
   voltdock --scan                扫描本机所有 USB HID 接口属性与蓝牙设备列表
-  voltdock --plugins             列出插件搜索目录与已加载的自定义插件
+  voltdock --auto-probe          对未适配的 USB/HID 设备执行公版指纹自动识别
+  voltdock --plugins             列出插件搜索目录与已加载的自定义/社区库插件
+  voltdock --sync-registry       从在线社区设备库同步最新第三方兼容规则
+  voltdock --export-diag         导出脱敏硬件诊断报告（用于提交社区适配）
   voltdock --test-plugin PATH    单独测试指定路径的插件 JSON 配置文件
   voltdock --demo                以内置示例数据预览 UI（不写入本地配置）
   voltdock --demo-view VIEW      指定预览视图: card-dark | card-light | compact-single | compact | compact-light | settings | scanner
@@ -211,6 +219,65 @@ fn run_test_plugin_cli(path_str: &str) {
     }
 }
 
+fn run_auto_probe_cli() {
+    attach_parent_console();
+    let (plugins, _) = load_all_plugins();
+    let snap = run_device_scan(&plugins);
+    let mut out = String::from("=== 公版指纹自动识别 ===\n");
+    let mut any_vendor = false;
+    for g in &snap.hid_groups {
+        if !g.has_vendor_channel {
+            continue;
+        }
+        any_vendor = true;
+        let res = run_auto_fingerprint_probe(&g.collections, LanguagePreference::Zh);
+        out.push_str(&format!(
+            "* {:04X}:{:04X} ({}) -> {}\n",
+            g.vid, g.pid, g.display_name, res.message
+        ));
+    }
+    if !any_vendor {
+        out.push_str("未发现含 0xFFxx 厂商通道的 USB HID 设备。\n");
+    }
+    write_cli_output(&out);
+}
+
+fn run_sync_registry_cli() {
+    attach_parent_console();
+    let cfg = AppConfig::load();
+    match sync_community_registry(&cfg.registry_url) {
+        Ok(sum) => {
+            write_cli_output(&format!(
+                "社区设备库同步成功: {} 款规则 (version={}, updated_at={})\n保存路径: {}\n",
+                sum.count,
+                sum.version,
+                sum.updated_at,
+                AppConfig::registry_cache_path().display()
+            ));
+        }
+        Err(e) => {
+            write_cli_output(&format!("社区设备库同步失败: {e}\n"));
+        }
+    }
+}
+
+fn run_export_diag_cli() {
+    attach_parent_console();
+    let (plugins, _) = load_all_plugins();
+    let snap = run_device_scan(&plugins);
+    let content = build_sanitized_diagnostic_bundle(&snap, None, &[]);
+    let mut out = content.clone();
+    match save_diagnostic_bundle(&content, "cli") {
+        Ok(path) => {
+            out.push_str(&format!("\n已保存脱敏诊断包至: {}\n", path.display()));
+        }
+        Err(e) => {
+            out.push_str(&format!("\n保存诊断包失败: {e}\n"));
+        }
+    }
+    write_cli_output(&out);
+}
+
 fn main() {
     install_panic_hook();
     ensure_plugins_dir_and_examples();
@@ -231,6 +298,18 @@ fn main() {
     }
     if args.iter().any(|a| a == "--scan" || a == "--scan-hid") {
         run_scan_cli();
+        return;
+    }
+    if args.iter().any(|a| a == "--auto-probe") {
+        run_auto_probe_cli();
+        return;
+    }
+    if args.iter().any(|a| a == "--sync-registry") {
+        run_sync_registry_cli();
+        return;
+    }
+    if args.iter().any(|a| a == "--export-diag") {
+        run_export_diag_cli();
         return;
     }
     if args.iter().any(|a| a == "--plugins") {
@@ -389,7 +468,13 @@ fn main() {
         drop(rep_tx);
         (tx, rep_rx)
     } else {
-        spawn_poll_worker(config.poll_interval_secs)
+        let (tx, rx) = spawn_poll_worker(config.poll_interval_secs);
+        if !config.voltage_calibrations.is_empty() {
+            let _ = tx.send(crate::manager::PollCommand::UpdateCalibrations(
+                config.voltage_calibrations.clone(),
+            ));
+        }
+        (tx, rx)
     };
 
     #[cfg(target_os = "windows")]

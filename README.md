@@ -69,9 +69,12 @@
 - **只显示已连接设备 + 边缘感知自适应扩展**：
   - 未开机或未建立连接的 2.4GHz 接收器默认自动隐藏，窗口尺寸严格贴合当前在线设备数量；也可按需在设置中开启“显示最近休眠的设备”。
   - 根据小组件当前停靠的屏幕工作区边缘自动决定延伸方向——靠左向右扩展、靠右向左扩展、靠底向上扩展、靠顶向下扩展，始终不越过屏幕边界或任务栏。
-- **插件化扩展 + 可视化协议探测器**：
-  - 支持编写声明式 `.json` 配置文件快速适配冷门品牌外设（HID 特征报告、Interrupt IN/OUT、XOR 掩码、校验和、BLE 自定义 GATT UUID 均可配置）。
-  - 内置 **USB/HID & 蓝牙设备扫描器**：枚举本机 HID 接口属性（`VID`、`PID`、`MI`、`UsagePage`、`Usage`、Report 长度）与蓝牙配对设备，支持界面实时试发测试帧、自动标出候选电量字节，一键保存插件并立即生效。
+- **插件化扩展 + 智能协议探测向导**：
+  - 支持编写声明式 `.json` 配置文件快速适配冷门品牌外设（HID 特征报告、Interrupt IN/OUT、XOR 掩码、校验和、**16-bit 原始电压与非线性放电曲线**、离散档位与 BLE 自定义 GATT UUID 均可配置）。
+  - **通用电池化学曲线与防抖自校准**：内置 `1S 锂电 / 1S 高压锂电 / 单节 AA / 双节 AA / 2S 锂电` 非线性放电曲线、脉冲负载中位数防抖、充电内阻虚高补偿，并支持设备卡片内一键切换电芯类型与「满电 100%」校准。
+  - **内置 USB/HID & 蓝牙扫描探测向导**：支持**一键公版指纹自动识别**（CompX / 荣源 / RealTek / GameSir / QMK-VIA 等）、**无线/充电差分定位向导**、**WebHID 网页驱动抓包导入**与**脱敏诊断包一键导出**。
+- **社区设备库热更新**：
+  - 内置 `registry/registry.json` 第三方社区设备规则库，支持在「已加载插件」页一键在线同步（WinHTTP HTTPS），无需重新编译即可适配更多型号。
 - **低资源占用与系统托盘**：
   - 托盘左键快速显隐，右键支持立即刷新、置顶切换、切换精简模式、打开扫描器与退出；单实例防重保护（重复启动自动唤醒已有窗口置前）与用户级开机自启。
 
@@ -86,8 +89,8 @@
 | **盖世小鸡 GameSir** | Nova 2 Lite 等 Zikway/Sapjoy 私有协议手柄接收器（`0x3537` / `0xFF7A`，支持 `0xFF` 充电态识别） | 2.4GHz / 有线 |
 | **通用蓝牙设备** | 所有向系统上报电量的蓝牙/BLE 耳机、TWS、键盘、鼠标、手柄与手机（PnP + GATT `0x180F`） | 蓝牙 Classic / BLE |
 | **游戏手柄** | Xbox（WGI / XInput 四段回退）、Sony DualSense / DualShock 4、Switch Pro / Joy-Con、8BitDo、飞智 FlyDigi | 2.4GHz / 蓝牙 / 有线 |
-| **更多 2.4GHz 品牌** | Logitech HID++ 2.0、Razer（90B 特征报告）、SteelSeries、HyperX、Corsair、CompX ODM（VGN/ATK/蜻蜓/狼蛛等）及标准 HID 电池（`0x0084`/`0x0085`） | 2.4GHz / 有线 |
-| **自定义扩展** | 通过用户 `.json` 插件适配任意冷门 HID / BLE GATT 设备 | 2.4GHz / 蓝牙 / 有线 |
+| **更多 2.4GHz 品牌** | Logitech HID++ 1.0/2.0、Razer（90B 特征报告）、SteelSeries、HyperX、Corsair、CompX ODM（VGN/ATK/蜻蜓/狼蛛/Lamzu/Scyrox等）、荣源/Yichip（Attack Shark/黑爵等）、QMK/VIA 键盘及标准 HID 电池（`0x0084`/`0x0085`） | 2.4GHz / 有线 |
+| **社区设备库 + 自定义扩展** | 内置社区设备规则库（支持一键在线同步）与用户 `.json` 插件（支持电压曲线/离散档位/HID/BLE） | 2.4GHz / 蓝牙 / 有线 |
 
 ---
 
@@ -112,6 +115,15 @@
 
 # 单独测试某个自定义插件 JSON 文件
 .\voltdock.exe --test-plugin "%APPDATA%\BatteryDisplay\plugins\my_device.json"
+
+# 对未适配的 USB/HID 设备执行公版指纹自动识别
+.\voltdock.exe --auto-probe
+
+# 从在线社区设备库同步最新第三方兼容规则
+.\voltdock.exe --sync-registry
+
+# 导出脱敏硬件诊断报告（自动隐藏路径与完整 MAC）
+.\voltdock.exe --export-diag
 
 # 使用内置演示数据预览界面（card-dark / card-light / compact-single / compact / compact-light / settings / scanner，可选 --lang zh|en）
 .\voltdock.exe --demo --demo-view card-dark
@@ -198,12 +210,14 @@ VoltDock 会自动扫描以下目录中的 `*.json` 插件文件：
 ```text
 VoltDock/
 ├── docs/images/          # 界面展示截图（含 en/ 英文截图）
-├── plugins/examples/     # 自定义设备插件参考模板（HID / 蓝牙 GATT）
+├── plugins/examples/     # 自定义设备插件参考模板（HID / 电压上报 / BLE GATT）
+├── registry/             # 社区维护的第三方外设规则库 (registry.json)
 ├── src/
-│   ├── plugins/          # 插件 JSON Schema 解析、通用协议执行器与 HID/蓝牙扫描器
-│   ├── providers/        # 内置各品牌设备协议实现（MCHOSE / GameSir / 蓝牙 / 手柄 / 主流外设）
+│   ├── plugins/          # 插件 Schema、通用执行器、公版自动识别、差分向导与社区库同步
+│   ├── providers/        # 内置各品牌设备协议实现（MCHOSE / GameSir / 蓝牙 / 手柄 / 主流与公版外设）
 │   ├── transport/        # Windows SetupAPI + Win32 Overlapped HID 通信层
-│   ├── ui/               # GPUI Kit 界面（完整卡片、精简换行悬浮条、设置抽屉、扫描探测向导）
+│   ├── ui/               # GPUI Kit 界面（完整卡片、精简悬浮条、电压校准条、设置与扫描探测向导）
+│   ├── battery_curve.rs  # 多体系非线性电池电压-电量转换与校准引擎
 │   ├── config.rs         # 用户配置持久化、版本迁移与异常崩溃日志
 │   ├── manager.rs        # 后台轮询调度、多通道去重、休眠状态缓存与低电量提醒
 │   └── platform_win.rs   # 系统托盘、单实例唤醒与边缘感知窗口定位引擎

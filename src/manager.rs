@@ -1,10 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
 
+use crate::battery_curve::{BatteryChemistry, VoltageCalibration, voltage_mv_to_percent};
 use crate::config::LanguagePreference;
 use crate::model::{DeviceKind, DeviceReading, PollReport, PowerState};
 use crate::plugins::runner::{
@@ -24,6 +25,7 @@ pub enum PollCommand {
     PollNow,
     ReloadPlugins,
     SetIntervalSecs(u64),
+    UpdateCalibrations(HashMap<String, VoltageCalibration>),
     Shutdown,
 }
 
@@ -33,18 +35,104 @@ struct CachedBattery {
     seen_at: DateTime<Local>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct VoltageFilterState {
+    samples_mv: VecDeque<u16>,
+    last_percent: Option<u8>,
+    last_charging: Option<bool>,
+    last_median_mv: Option<u16>,
+    observed_max_mv: Option<u16>,
+    observed_min_mv: Option<u16>,
+}
+
+impl VoltageFilterState {
+    fn push_and_median(&mut self, mv: u16, is_charging: bool) -> u16 {
+        if self.last_charging != Some(is_charging) {
+            self.samples_mv.clear();
+            self.last_charging = Some(is_charging);
+            self.last_percent = None;
+        }
+        if self.samples_mv.len() >= 5 {
+            self.samples_mv.pop_front();
+        }
+        self.samples_mv.push_back(mv);
+        let mut sorted: Vec<u16> = self.samples_mv.iter().copied().collect();
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2];
+        if !is_charging {
+            self.observed_max_mv = Some(self.observed_max_mv.map_or(median, |m| m.max(median)));
+            self.observed_min_mv = Some(self.observed_min_mv.map_or(median, |m| m.min(median)));
+        }
+        median
+    }
+}
+
 #[derive(Default)]
 pub struct PollStateTracker {
     last_known_battery: HashMap<String, CachedBattery>,
     low_alerted: HashSet<String>,
+    voltage_filters: HashMap<String, VoltageFilterState>,
+    calibrations: HashMap<String, VoltageCalibration>,
 }
 
 impl PollStateTracker {
-    /// Applies sleep-cache retention (preserving last known % when a wireless dongle
-    /// reports Sleeping or Charging without an exact percentage like GameSir 0xFF)
+    pub fn set_calibrations(&mut self, cals: HashMap<String, VoltageCalibration>) {
+        self.calibrations = cals;
+        for vf in self.voltage_filters.values_mut() {
+            vf.last_percent = None;
+        }
+    }
+
+    /// Applies voltage median smoothing + self-calibration, sleep-cache retention,
     /// and merges/deduplicates multi-transport reports.
     pub fn process(&mut self, mut raw: Vec<DeviceReading>) -> Vec<DeviceReading> {
         let now = Local::now();
+
+        for dev in &mut raw {
+            if let Some(raw_mv) = dev.voltage_mv
+                && !dev.power_state.is_inactive()
+            {
+                let is_charging = dev.power_state.is_charging_or_full();
+                let vf = self.voltage_filters.entry(dev.id.clone()).or_default();
+                let median_mv = vf.push_and_median(raw_mv, is_charging);
+                if dev.power_state == PowerState::Full {
+                    vf.observed_max_mv =
+                        Some(vf.observed_max_mv.map_or(median_mv, |m| m.max(median_mv)));
+                }
+                let user_cal = self.calibrations.get(&dev.id);
+                let mut eff_cal = user_cal.cloned().unwrap_or_default();
+                if eff_cal.observed_max_mv.is_none() {
+                    eff_cal.observed_max_mv = vf.observed_max_mv;
+                }
+                if eff_cal.observed_min_mv.is_none() {
+                    eff_cal.observed_min_mv = vf.observed_min_mv;
+                }
+                if (dev.approximate || user_cal.is_some())
+                    && let Some((mut pct, _)) = voltage_mv_to_percent(
+                        median_mv,
+                        BatteryChemistry::Auto,
+                        is_charging,
+                        Some(&eff_cal),
+                        None,
+                    )
+                {
+                    if let (Some(prev_pct), Some(prev_mv)) = (vf.last_percent, vf.last_median_mv)
+                        && ((!is_charging
+                            && pct > prev_pct
+                            && median_mv <= prev_mv.saturating_add(60))
+                            || (is_charging
+                                && pct < prev_pct
+                                && median_mv.saturating_add(60) >= prev_mv))
+                    {
+                        pct = prev_pct;
+                    }
+                    dev.battery_percent = Some(pct);
+                    vf.last_percent = Some(pct);
+                }
+                vf.last_median_mv = Some(median_mv);
+                dev.voltage_mv = Some(median_mv);
+            }
+        }
 
         // Update cache for any live numeric battery reading
         for dev in &raw {
@@ -124,12 +212,22 @@ pub fn deduplicate_readings(raw: Vec<DeviceReading>) -> Vec<DeviceReading> {
         .filter(|d| d.provider.starts_with("plugin:") && d.power_state != PowerState::Offline)
         .filter_map(|d| d.vid_pid)
         .collect();
+    let active_builtin_vps: HashSet<(u16, u16)> = raw
+        .iter()
+        .filter(|d| {
+            !d.provider.starts_with("plugin:")
+                && !d.provider.starts_with("registry:")
+                && d.power_state != PowerState::Offline
+        })
+        .filter_map(|d| d.vid_pid)
+        .collect();
 
     // 1. Check if a vendor gamepad provider (GameSir / FlyDigi / Sony / Switch / 8BitDo or plugin) is active
     let has_active_vendor_dongle_pad = raw.iter().any(|d| {
         d.kind == DeviceKind::Gamepad
             && (matches!(d.provider.as_str(), "gamesir_hid" | "flydigi_hid")
-                || d.provider.starts_with("plugin:"))
+                || d.provider.starts_with("plugin:")
+                || d.provider.starts_with("registry:"))
             && !d.power_state.is_inactive()
     });
     let has_any_vendor_pad = raw.iter().any(|d| {
@@ -145,10 +243,16 @@ pub fn deduplicate_readings(raw: Vec<DeviceReading>) -> Vec<DeviceReading> {
 
     let mut by_id: HashMap<String, DeviceReading> = HashMap::new();
     for d in raw {
-        // User plugins that actively produce a reading override built-in providers for the same VID:PID
+        // Precedence: User Plugin > Built-in Provider > Community Registry
         if !d.provider.starts_with("plugin:")
             && let Some(vp) = d.vid_pid
             && active_plugin_vps.contains(&vp)
+        {
+            continue;
+        }
+        if d.provider.starts_with("registry:")
+            && let Some(vp) = d.vid_pid
+            && active_builtin_vps.contains(&vp)
         {
             continue;
         }
@@ -196,10 +300,16 @@ pub fn deduplicate_readings(raw: Vec<DeviceReading>) -> Vec<DeviceReading> {
 fn score_reading(d: &DeviceReading) -> (u8, u8, u8, u8, u8) {
     let active = u8::from(!d.power_state.is_inactive());
     let has_pct = u8::from(d.battery_percent.is_some());
-    let is_plugin = u8::from(d.provider.starts_with("plugin:"));
+    let tier = if d.provider.starts_with("plugin:") {
+        3
+    } else if d.provider.starts_with("registry:") {
+        1
+    } else {
+        2
+    };
     let charging = u8::from(d.power_state.is_charging_or_full());
     let exact = u8::from(!d.approximate);
-    (active, has_pct, is_plugin, charging, exact)
+    (active, has_pct, tier, charging, exact)
 }
 
 pub fn run_single_poll() -> PollReport {
@@ -286,6 +396,10 @@ pub fn spawn_poll_worker(
                                 }
                                 PollCommand::SetIntervalSecs(s) => {
                                     interval = Duration::from_secs(s.max(5));
+                                    true
+                                }
+                                PollCommand::UpdateCalibrations(cals) => {
+                                    tracker.set_calibrations(cals);
                                     true
                                 }
                                 PollCommand::Shutdown => false,
@@ -464,6 +578,7 @@ mod tests {
             last_seen: Local::now(),
             approximate: false,
             detail: None,
+            voltage_mv: None,
         }
     }
 
@@ -530,5 +645,40 @@ mod tests {
         assert_eq!(tracker.collect_low_battery_alerts(&d_chg, 20, true).len(), 0);
         // Dropping low again triggers fresh alert
         assert_eq!(tracker.collect_low_battery_alerts(&d_low, 20, true).len(), 1);
+    }
+
+    #[test]
+    fn voltage_smoothing_monotonic_and_precedence() {
+        let mut tracker = PollStateTracker::default();
+        let mk_v = |mv: u16, chg: bool| {
+            let mut d = mk_dev("v1", DeviceKind::Mouse, "plugin:v1", Some(50), if chg { PowerState::Charging } else { PowerState::Discharging });
+            d.approximate = true;
+            d.voltage_mv = Some(mv);
+            d.vid_pid = Some((0x1234, 0x5678));
+            d
+        };
+
+        // Steady ~3807mV -> 50%
+        let r1 = tracker.process(vec![mk_v(3807, false)]);
+        assert_eq!(r1[0].battery_percent, Some(50));
+
+        // Slight load bounce to 3830mV (< +60mV) while discharging must NOT jump upward
+        let r2 = tracker.process(vec![mk_v(3830, false)]);
+        assert_eq!(r2[0].battery_percent, Some(50));
+
+        // Precedence: User plugin > Built-in > Community Registry for same VID:PID
+        let mut reg = mk_dev("reg", DeviceKind::Mouse, "registry:m", Some(70), PowerState::Discharging);
+        reg.vid_pid = Some((0xABCD, 0x0001));
+        let mut builtin = mk_dev("bi", DeviceKind::Mouse, "compx_hid", Some(75), PowerState::Discharging);
+        builtin.vid_pid = Some((0xABCD, 0x0001));
+        let dedup1 = deduplicate_readings(vec![reg.clone(), builtin.clone()]);
+        assert_eq!(dedup1.len(), 1);
+        assert_eq!(dedup1[0].provider, "compx_hid");
+
+        let mut user = mk_dev("usr", DeviceKind::Mouse, "plugin:u", Some(80), PowerState::Discharging);
+        user.vid_pid = Some((0xABCD, 0x0001));
+        let dedup2 = deduplicate_readings(vec![reg, builtin, user]);
+        assert_eq!(dedup2.len(), 1);
+        assert_eq!(dedup2[0].provider, "plugin:u");
     }
 }

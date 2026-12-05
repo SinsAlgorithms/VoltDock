@@ -8,20 +8,30 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::Local;
 
+use crate::battery_curve::{normalize_to_mv, voltage_mv_to_percent};
 use crate::config::AppConfig;
 use crate::model::{ConnectionType, DeviceReading, PowerState};
 use crate::plugins::schema::{
-    ByteCondition, ChecksumKind, HidProtocolMode, HidProtocolSpec, PluginMatchRule, PluginSpec,
-    PluginTransport, parse_hex_bytes,
+    ByteCondition, ChecksumKind, HidProtocolMode, HidProtocolSpec, LevelMode, PluginMatchRule,
+    PluginSpec, PluginTransport, ValueFormat, parse_hex_bytes,
 };
 use crate::providers::{BatteryProvider, ProviderContext};
 use crate::transport::hid::{HidDeviceInfo, HidHandle};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginSource {
+    #[default]
+    User,
+    Bundled,
+    Registry,
+}
 
 #[derive(Debug, Clone)]
 pub struct LoadedPlugin {
     pub path: PathBuf,
     pub spec: PluginSpec,
     pub is_user_dir: bool,
+    pub source: PluginSource,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +70,10 @@ pub fn example_plugin_files() -> Vec<(&'static str, &'static str)> {
         (
             "ble_custom_gatt.json.example",
             include_str_or_ble_example(),
+        ),
+        (
+            "voltage_mouse.json.example",
+            include_str_or_voltage_example(),
         ),
     ]
 }
@@ -237,6 +251,10 @@ fn include_str_or_ble_example() -> &'static str {
 "#
 }
 
+fn include_str_or_voltage_example() -> &'static str {
+    include_str!("../../plugins/examples/voltage_mouse.json.example")
+}
+
 pub fn ensure_plugins_dir_and_examples() {
     let dir = AppConfig::plugins_dir();
     let examples_dir = dir.join("examples");
@@ -268,12 +286,37 @@ pub fn load_plugin_file(path: &Path, is_user_dir: bool) -> Result<LoadedPlugin> 
         path: path.to_path_buf(),
         spec,
         is_user_dir,
+        source: if is_user_dir {
+            PluginSource::User
+        } else {
+            PluginSource::Bundled
+        },
     })
+}
+
+pub fn merge_plugins_by_precedence(
+    local_plugins: Vec<LoadedPlugin>,
+    registry_plugins: Vec<LoadedPlugin>,
+) -> Vec<LoadedPlugin> {
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in local_plugins.into_iter().chain(registry_plugins) {
+        if seen_ids.insert(p.spec.id.clone()) {
+            out.push(p);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.spec
+            .priority
+            .cmp(&a.spec.priority)
+            .then_with(|| a.spec.id.cmp(&b.spec.id))
+    });
+    out
 }
 
 pub fn load_all_plugins() -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
     let user_dir = AppConfig::plugins_dir();
-    let mut plugins = Vec::new();
+    let mut local_plugins = Vec::new();
     let mut errors = Vec::new();
 
     for dir in plugin_search_dirs() {
@@ -294,7 +337,7 @@ pub fn load_all_plugins() -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
                 continue;
             }
             match load_plugin_file(&path, is_user_dir) {
-                Ok(p) => plugins.push(p),
+                Ok(p) => local_plugins.push(p),
                 Err(e) => errors.push(PluginLoadError {
                     path,
                     error: e.to_string(),
@@ -303,12 +346,10 @@ pub fn load_all_plugins() -> (Vec<LoadedPlugin>, Vec<PluginLoadError>) {
         }
     }
 
-    plugins.sort_by(|a, b| {
-        b.spec
-            .priority
-            .cmp(&a.spec.priority)
-            .then_with(|| a.spec.id.cmp(&b.spec.id))
-    });
+    let (reg_plugins, _, reg_errors) = crate::plugins::registry::load_registry_plugins();
+    errors.extend(reg_errors);
+
+    let plugins = merge_plugins_by_precedence(local_plugins, reg_plugins);
     (plugins, errors)
 }
 
@@ -464,10 +505,42 @@ fn conditions_all_match(conds: &[ByteCondition], buf: &[u8]) -> bool {
     conds.iter().all(|c| c.matches(buf))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPluginReading {
+    pub percent: Option<u8>,
+    pub state: PowerState,
+    pub voltage_mv: Option<u16>,
+    pub approximate: bool,
+}
+
+fn parse_charging_state(proto: &HidProtocolSpec, buf: &[u8]) -> Option<PowerState> {
+    let cs = proto.charging.as_ref()?;
+    let &cb = buf.get(cs.offset)?;
+    let cshift = cs.shift_right.min(7);
+    let cval = (cb & cs.mask) >> cshift;
+    if cs.full_equals == Some(cval) {
+        Some(PowerState::Full)
+    } else if let Some(eq) = cs.equals {
+        if cval == eq {
+            Some(PowerState::Charging)
+        } else {
+            Some(PowerState::Discharging)
+        }
+    } else if cs.nonzero {
+        if cval != 0 {
+            Some(PowerState::Charging)
+        } else {
+            Some(PowerState::Discharging)
+        }
+    } else {
+        Some(PowerState::Discharging)
+    }
+}
+
 pub fn parse_plugin_response(
     proto: &HidProtocolSpec,
     raw: &[u8],
-) -> Option<(Option<u8>, PowerState)> {
+) -> Option<ParsedPluginReading> {
     if raw.len() < proto.response_min_len {
         return None;
     }
@@ -484,62 +557,146 @@ pub fn parse_plugin_response(
     }
 
     if !proto.offline_match.is_empty() && conditions_all_match(&proto.offline_match, &buf) {
-        return Some((None, PowerState::Offline));
+        return Some(ParsedPluginReading {
+            percent: None,
+            state: PowerState::Offline,
+            voltage_mv: None,
+            approximate: false,
+        });
     }
 
-    let &raw_lvl_byte = buf.get(proto.level.offset)?;
-    let shift = proto.level.shift_right.min(7);
-    let val = (raw_lvl_byte & proto.level.mask) >> shift;
+    let charging_state = parse_charging_state(proto, &buf);
+    let is_charging = charging_state
+        .map(|s| s.is_charging_or_full())
+        .unwrap_or(false);
 
-    if let Some(special) = proto.level.charging_special_value
-        && (val == special || raw_lvl_byte == special)
-    {
-        return Some((None, PowerState::Charging));
-    }
-
-    if val < proto.level.min_valid || val > proto.level.max_valid {
-        return None;
-    }
-
-    let pct = if proto.level.scale_max > 0 && proto.level.scale_max != 100 {
-        ((val as f64 / proto.level.scale_max as f64) * 100.0)
-            .round()
-            .clamp(0.0, 100.0) as u8
-    } else {
-        val.min(100)
-    };
-
-    let state = if let Some(cs) = &proto.charging {
-        if let Some(&cb) = buf.get(cs.offset) {
-            let cshift = cs.shift_right.min(7);
-            let cval = (cb & cs.mask) >> cshift;
-            if cs.full_equals == Some(cval) {
-                PowerState::Full
-            } else if let Some(eq) = cs.equals {
-                if cval == eq {
-                    PowerState::Charging
-                } else {
-                    PowerState::Discharging
-                }
-            } else if cs.nonzero {
-                if cval != 0 {
-                    PowerState::Charging
-                } else {
-                    PowerState::Discharging
-                }
-            } else {
-                PowerState::Discharging
+    let off = proto.level.offset;
+    let raw_val: u16 = match proto.level.format {
+        ValueFormat::U8 => {
+            let &b = buf.get(off)?;
+            let shift = proto.level.shift_right.min(7);
+            let v = (b & proto.level.mask) >> shift;
+            if let Some(special) = proto.level.charging_special_value
+                && (v == special || b == special)
+            {
+                return Some(ParsedPluginReading {
+                    percent: None,
+                    state: PowerState::Charging,
+                    voltage_mv: None,
+                    approximate: false,
+                });
             }
-        } else {
-            PowerState::Discharging
+            v as u16
         }
-    } else if pct == 100 {
-        PowerState::Full
-    } else {
-        PowerState::Discharging
+        ValueFormat::U16Le => {
+            let lo = *buf.get(off)?;
+            let hi = *buf.get(off + 1)?;
+            let v = u16::from_le_bytes([lo, hi]);
+            if let Some(special) = proto.level.charging_special_value
+                && v == special as u16
+            {
+                return Some(ParsedPluginReading {
+                    percent: None,
+                    state: PowerState::Charging,
+                    voltage_mv: None,
+                    approximate: false,
+                });
+            }
+            v
+        }
+        ValueFormat::U16Be => {
+            let hi = *buf.get(off)?;
+            let lo = *buf.get(off + 1)?;
+            let v = u16::from_be_bytes([hi, lo]);
+            if let Some(special) = proto.level.charging_special_value
+                && v == special as u16
+            {
+                return Some(ParsedPluginReading {
+                    percent: None,
+                    state: PowerState::Charging,
+                    voltage_mv: None,
+                    approximate: false,
+                });
+            }
+            v
+        }
     };
 
-    Some((Some(pct), state))
+    let (pct, voltage_mv, approximate) = match proto.level.mode {
+        LevelMode::Percent => {
+            let min_v = proto.level.min_valid.unwrap_or(0);
+            let max_v = proto
+                .level
+                .max_valid
+                .unwrap_or_else(|| proto.level.scale_max.max(100));
+            if raw_val < min_v || raw_val > max_v {
+                return None;
+            }
+            let pct = if proto.level.scale_max > 0 && proto.level.scale_max != 100 {
+                ((raw_val as f64 / proto.level.scale_max as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8
+            } else {
+                raw_val.min(100) as u8
+            };
+            (pct, None, false)
+        }
+        LevelMode::Voltage => {
+            let mv = normalize_to_mv(raw_val as u32, proto.level.voltage_unit)?;
+            if let Some(min_v) = proto.level.min_valid
+                && mv < min_v
+            {
+                return None;
+            }
+            if let Some(max_v) = proto.level.max_valid
+                && mv > max_v
+            {
+                return None;
+            }
+            let custom = (!proto.level.voltage_curve.is_empty())
+                .then_some(proto.level.voltage_curve.as_slice());
+            let (pct, _) =
+                voltage_mv_to_percent(mv, proto.level.chemistry, is_charging, None, custom)?;
+            (pct, Some(mv), true)
+        }
+        LevelMode::DiscreteSteps => {
+            let pct = if !proto.level.step_map.is_empty() {
+                proto
+                    .level
+                    .step_map
+                    .iter()
+                    .find(|(k, _)| *k == raw_val)
+                    .map(|(_, v)| (*v).min(100))?
+            } else {
+                let min_v = proto.level.min_valid.unwrap_or(0);
+                let max_v = proto
+                    .level
+                    .max_valid
+                    .unwrap_or_else(|| proto.level.scale_max.max(1));
+                if raw_val < min_v || raw_val > max_v {
+                    return None;
+                }
+                let denom = proto.level.scale_max.max(1) as f64;
+                ((raw_val as f64 / denom) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8
+            };
+            (pct, None, true)
+        }
+    };
+
+    let state = match charging_state {
+        Some(st) => st,
+        None if pct == 100 => PowerState::Full,
+        None => PowerState::Discharging,
+    };
+
+    Some(ParsedPluginReading {
+        percent: Some(pct),
+        state,
+        voltage_mv,
+        approximate,
+    })
 }
 
 fn query_hid_plugin_collection(
@@ -547,7 +704,7 @@ fn query_hid_plugin_collection(
     proto: &HidProtocolSpec,
     diag: &mut Vec<String>,
     plugin_id: &str,
-) -> Option<(Option<u8>, PowerState)> {
+) -> Option<ParsedPluginReading> {
     let retries = proto.retries.clamp(1, 8);
     let timeout_ms = proto.timeout_ms.clamp(60, 4000);
     let max_reads = proto.max_reads.clamp(1, 24);
@@ -704,7 +861,7 @@ impl BatteryProvider for PluginHidProvider {
             }
 
             for ((vid, pid), cols) in grouped {
-                let mut parsed: Option<(Option<u8>, PowerState)> = None;
+                let mut parsed: Option<ParsedPluginReading> = None;
                 for col in &cols {
                     if let Some(res) = query_hid_plugin_collection(col, proto, diag, &spec.id) {
                         parsed = Some(res);
@@ -724,13 +881,17 @@ impl BatteryProvider for PluginHidProvider {
                     spec.name.clone()
                 };
 
+                let provider_tag = match loaded.source {
+                    PluginSource::Registry => format!("registry:{}", spec.id),
+                    PluginSource::User | PluginSource::Bundled => format!("plugin:{}", spec.id),
+                };
                 let dev_id = format!("plugin:{}:{vid:04x}:{pid:04x}", spec.id);
-                if let Some((pct, st)) = parsed {
+                if let Some(res) = parsed {
                     diag.push(format!(
-                        "[plugin:{}] {vid:04X}:{pid:04X} '{name}' -> {:?}% st={st:?}",
-                        spec.id, pct
+                        "[{provider_tag}] {vid:04X}:{pid:04X} '{name}' -> {:?}% st={:?} mv={:?}",
+                        res.percent, res.state, res.voltage_mv
                     ));
-                    let conn = if st == PowerState::Charging
+                    let conn = if res.state == PowerState::Charging
                         && spec.connection == ConnectionType::Dongle24G
                     {
                         ConnectionType::Wired
@@ -743,19 +904,24 @@ impl BatteryProvider for PluginHidProvider {
                         brand: spec.brand.clone(),
                         kind: spec.kind,
                         connection: conn,
-                        battery_percent: pct,
-                        power_state: st,
-                        provider: format!("plugin:{}", spec.id),
+                        battery_percent: res.percent,
+                        power_state: res.state,
+                        provider: provider_tag,
                         vid_pid: Some((vid, pid)),
                         mac_address: None,
                         last_seen: Local::now(),
-                        approximate: false,
-                        detail: Some(format!("插件: {}", spec.id)),
+                        approximate: res.approximate,
+                        detail: Some(match loaded.source {
+                            PluginSource::Registry => format!("社区设备库: {}", spec.id),
+                            PluginSource::User | PluginSource::Bundled => {
+                                format!("插件: {}", spec.id)
+                            }
+                        }),
+                        voltage_mv: res.voltage_mv,
                     });
                 } else {
                     diag.push(format!(
-                        "[plugin:{}] {vid:04X}:{pid:04X} '{name}' offline/no reply",
-                        spec.id
+                        "[{provider_tag}] {vid:04X}:{pid:04X} '{name}' offline/no reply"
                     ));
                     out.push(DeviceReading {
                         id: dev_id,
@@ -765,12 +931,13 @@ impl BatteryProvider for PluginHidProvider {
                         connection: spec.connection,
                         battery_percent: None,
                         power_state: PowerState::Offline,
-                        provider: format!("plugin:{}", spec.id),
+                        provider: provider_tag,
                         vid_pid: Some((vid, pid)),
                         mac_address: None,
                         last_seen: Local::now(),
                         approximate: false,
                         detail: Some("接收器在线，设备未开机/未连接".to_string()),
+                        voltage_mv: None,
                     });
                 }
             }
@@ -802,7 +969,12 @@ mod tests {
         raw.extend(decoded_payload.iter().map(|b| b ^ 0xFF));
         assert_eq!(
             parse_plugin_response(m_proto, &raw),
-            Some((Some(79), PowerState::Discharging))
+            Some(ParsedPluginReading {
+                percent: Some(79),
+                state: PowerState::Discharging,
+                voltage_mv: None,
+                approximate: false,
+            })
         );
 
         let compx: PluginSpec = serde_json::from_str(include_str_or_compx_example()).unwrap();
@@ -811,7 +983,12 @@ mod tests {
         assert_eq!(c_req.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0x55);
         assert_eq!(
             parse_plugin_response(c_proto, &[0x08, 0x04, 0, 0, 0, 0, 64, 1, 0, 0]),
-            Some((Some(64), PowerState::Charging))
+            Some(ParsedPluginReading {
+                percent: Some(64),
+                state: PowerState::Charging,
+                voltage_mv: None,
+                approximate: false,
+            })
         );
     }
 
@@ -824,7 +1001,12 @@ mod tests {
         frame[19] = 0xFF;
         assert_eq!(
             parse_plugin_response(g_proto, &frame),
-            Some((None, PowerState::Charging))
+            Some(ParsedPluginReading {
+                percent: None,
+                state: PowerState::Charging,
+                voltage_mv: None,
+                approximate: false,
+            })
         );
 
         // Ignored unsolicited F4 00 frame
@@ -851,8 +1033,61 @@ mod tests {
         let proto = spec.protocol.unwrap();
         assert_eq!(
             parse_plugin_response(&proto, &[0x00, 0x00, 0x14, 0x00]),
-            Some((Some(80), PowerState::Charging))
+            Some(ParsedPluginReading {
+                percent: Some(80),
+                state: PowerState::Charging,
+                voltage_mv: None,
+                approximate: false,
+            })
         );
+    }
+
+    #[test]
+    fn parses_voltage_u16_and_discrete_steps() {
+        let volt_spec: PluginSpec =
+            serde_json::from_str(include_str_or_voltage_example()).unwrap();
+        let v_proto = volt_spec.protocol.as_ref().unwrap();
+        // 3807 mV BE = 0x0E 0xDF -> 50% LiPo1S
+        let mut frame = vec![0u8; 17];
+        frame[0] = 0x08;
+        frame[1] = 0x04;
+        frame[7] = 0x00;
+        frame[8] = 0x0E;
+        frame[9] = 0xDF;
+        let parsed = parse_plugin_response(v_proto, &frame).unwrap();
+        assert_eq!(parsed.percent, Some(50));
+        assert_eq!(parsed.voltage_mv, Some(3807));
+        assert_eq!(parsed.state, PowerState::Discharging);
+        assert!(parsed.approximate);
+
+        // Charging flag on -> IR compensation drops estimated %
+        frame[7] = 0x01;
+        let parsed_chg = parse_plugin_response(v_proto, &frame).unwrap();
+        assert_eq!(parsed_chg.state, PowerState::Charging);
+        assert!(parsed_chg.percent.unwrap() < 50);
+
+        // U16Le + DiscreteSteps
+        let discrete_json = r#"{
+            "id": "steps",
+            "name": "Steps",
+            "kind": "Mouse",
+            "match": { "vid": "0x1234" },
+            "protocol": {
+                "mode": "passive_input",
+                "response_min_len": 4,
+                "level": {
+                    "offset": 1,
+                    "format": "u16_le",
+                    "mode": "discrete_steps",
+                    "step_map": [[1, 15], [2, 50], [3, 95]]
+                }
+            }
+        }"#;
+        let dspec: PluginSpec = serde_json::from_str(discrete_json).unwrap();
+        let dproto = dspec.protocol.unwrap();
+        let dparsed = parse_plugin_response(&dproto, &[0xAA, 0x02, 0x00, 0x00]).unwrap();
+        assert_eq!(dparsed.percent, Some(50));
+        assert!(dparsed.approximate);
     }
 
     #[test]
@@ -884,5 +1119,51 @@ mod tests {
         wrong_mi.interface_number = Some(1);
         assert!(!matches_hid_rule(&dev, &wrong_mi));
         assert_eq!(DeviceKind::Mouse, DeviceKind::Mouse);
+    }
+
+    #[test]
+    fn merges_local_and_registry_with_user_precedence() {
+        let user_spec = PluginSpec {
+            id: "reg-atk-f1-x1".to_string(),
+            name: "User Override".to_string(),
+            ..Default::default()
+        };
+        let reg_spec = PluginSpec {
+            id: "reg-atk-f1-x1".to_string(),
+            name: "Registry Default".to_string(),
+            ..Default::default()
+        };
+        let reg_other = PluginSpec {
+            id: "reg-other".to_string(),
+            name: "Other".to_string(),
+            ..Default::default()
+        };
+
+        let merged = merge_plugins_by_precedence(
+            vec![LoadedPlugin {
+                path: PathBuf::from("u.json"),
+                spec: user_spec,
+                is_user_dir: true,
+                source: PluginSource::User,
+            }],
+            vec![
+                LoadedPlugin {
+                    path: PathBuf::from("r1.json"),
+                    spec: reg_spec,
+                    is_user_dir: false,
+                    source: PluginSource::Registry,
+                },
+                LoadedPlugin {
+                    path: PathBuf::from("r2.json"),
+                    spec: reg_other,
+                    is_user_dir: false,
+                    source: PluginSource::Registry,
+                },
+            ],
+        );
+        assert_eq!(merged.len(), 2);
+        let hit = merged.iter().find(|p| p.spec.id == "reg-atk-f1-x1").unwrap();
+        assert_eq!(hit.spec.name, "User Override");
+        assert_eq!(hit.source, PluginSource::User);
     }
 }

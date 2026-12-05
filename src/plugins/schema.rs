@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+use crate::battery_curve::{BatteryChemistry, VoltageUnit};
 use crate::model::{ConnectionType, DeviceKind};
 
 // ============================================================================
@@ -363,6 +364,24 @@ impl ByteCondition {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueFormat {
+    #[default]
+    U8,
+    U16Le,
+    U16Be,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LevelMode {
+    #[default]
+    Percent,
+    Voltage,
+    DiscreteSteps,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LevelExtractSpec {
@@ -370,9 +389,17 @@ pub struct LevelExtractSpec {
     #[serde(deserialize_with = "de_u8_hex", serialize_with = "ser_u8_hex")]
     pub mask: u8,
     pub shift_right: u8,
+    pub format: ValueFormat,
+    pub mode: LevelMode,
     pub scale_max: u16,
-    pub min_valid: u8,
-    pub max_valid: u8,
+    pub min_valid: Option<u16>,
+    pub max_valid: Option<u16>,
+    pub voltage_unit: VoltageUnit,
+    pub chemistry: BatteryChemistry,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voltage_curve: Vec<(u16, u8)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_map: Vec<(u16, u8)>,
     #[serde(
         deserialize_with = "de_opt_u8_hex",
         serialize_with = "ser_opt_u8_hex"
@@ -386,9 +413,15 @@ impl Default for LevelExtractSpec {
             offset: 0,
             mask: 0xFF,
             shift_right: 0,
+            format: ValueFormat::U8,
+            mode: LevelMode::Percent,
             scale_max: 100,
-            min_valid: 0,
-            max_valid: 100,
+            min_valid: None,
+            max_valid: None,
+            voltage_unit: VoltageUnit::Auto,
+            chemistry: BatteryChemistry::Auto,
+            voltage_curve: Vec::new(),
+            step_map: Vec::new(),
             charging_special_value: None,
         }
     }

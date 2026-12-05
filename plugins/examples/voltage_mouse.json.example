@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "id": "custom-voltage-mouse",
+  "name": "通用电压上报无线鼠标 (示例插件)",
+  "brand": "Generic",
+  "kind": "Mouse",
+  "connection": "Dongle24G",
+  "enabled": false,
+  "priority": 100,
+  "transport": "hid",
+  "match": {
+    "vid": "0x1234",
+    "pids": ["0x5678"],
+    "usage_page": "0xFF00"
+  },
+  "protocol": {
+    "mode": "output_input",
+    "report_len": 17,
+    "request_hex": "08 04",
+    "checksum": "comp_x55",
+    "timeout_ms": 350,
+    "max_reads": 4,
+    "response_min_len": 10,
+    "response_match": [
+      { "offset": 0, "equals": "0x08" },
+      { "offset": 1, "equals": "0x04" }
+    ],
+    "level": {
+      "offset": 8,
+      "format": "u16_be",
+      "mode": "voltage",
+      "voltage_unit": "auto",
+      "chemistry": "auto"
+    },
+    "charging": {
+      "offset": 7,
+      "mask": "0xFF",
+      "nonzero": true
+    }
+  }
+}

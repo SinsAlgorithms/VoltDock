@@ -7,6 +7,8 @@ use anyhow::Result;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
+use crate::battery_curve::VoltageCalibration;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemePreference {
     System,
@@ -55,7 +57,12 @@ pub struct AppConfig {
     pub glass_backdrop: bool,
     pub hidden_device_ids: Vec<String>,
     pub custom_names: HashMap<String, String>,
+    pub voltage_calibrations: HashMap<String, VoltageCalibration>,
+    pub registry_url: String,
 }
+
+pub const DEFAULT_REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/SinsAlgorithms/VoltDock/main/registry/registry.json";
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -77,6 +84,8 @@ impl Default for AppConfig {
             glass_backdrop: true,
             hidden_device_ids: Vec::new(),
             custom_names: HashMap::new(),
+            voltage_calibrations: HashMap::new(),
+            registry_url: DEFAULT_REGISTRY_URL.to_string(),
         }
     }
 }
@@ -95,6 +104,18 @@ impl AppConfig {
 
     pub fn plugins_dir() -> PathBuf {
         Self::app_data_dir().join("plugins")
+    }
+
+    pub fn registry_dir() -> PathBuf {
+        Self::app_data_dir().join("registry")
+    }
+
+    pub fn registry_cache_path() -> PathBuf {
+        Self::registry_dir().join("registry.json")
+    }
+
+    pub fn diagnostics_dir() -> PathBuf {
+        Self::app_data_dir().join("diagnostics")
     }
 
     pub fn crash_log_path() -> PathBuf {

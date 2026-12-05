@@ -166,6 +166,7 @@ fn poll_sony_hid(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<D
                     last_seen: Local::now(),
                     approximate: false,
                     detail: None,
+                    voltage_mv: None,
                 });
                 break;
             }
@@ -198,6 +199,7 @@ fn poll_sony_hid(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec<D
                     last_seen: Local::now(),
                     approximate: false,
                     detail: None,
+                    voltage_mv: None,
                 });
                 break;
             }
@@ -254,6 +256,7 @@ fn poll_switch_hid(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec
                 last_seen: Local::now(),
                 approximate: false,
                 detail: None,
+                voltage_mv: None,
             });
         }
     }
@@ -297,6 +300,7 @@ fn poll_8bitdo_hid(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Vec
                 last_seen: Local::now(),
                 approximate: false,
                 detail: None,
+                voltage_mv: None,
             });
         }
     }
@@ -338,6 +342,7 @@ fn poll_flydigi_hid(hid_devices: &[HidDeviceInfo], diag: &mut Vec<String>) -> Ve
                 last_seen: Local::now(),
                 approximate: false,
                 detail: None,
+                voltage_mv: None,
             });
         }
     }
@@ -405,6 +410,7 @@ fn poll_wgi_and_xinput(diag: &mut Vec<String>) -> Vec<DeviceReading> {
                     last_seen: Local::now(),
                     approximate: false,
                     detail: None,
+                    voltage_mv: None,
                 });
             }
         }
@@ -442,6 +448,7 @@ fn poll_wgi_and_xinput(diag: &mut Vec<String>) -> Vec<DeviceReading> {
                     last_seen: Local::now(),
                     approximate: true,
                     detail: Some("有线或无电量上报接收器".to_string()),
+                    voltage_mv: None,
                 });
                 continue;
             }
@@ -472,6 +479,7 @@ fn poll_wgi_and_xinput(diag: &mut Vec<String>) -> Vec<DeviceReading> {
                     last_seen: Local::now(),
                     approximate: true,
                     detail: Some("XInput 四段电量估算".to_string()),
+                    voltage_mv: None,
                 });
             }
         }

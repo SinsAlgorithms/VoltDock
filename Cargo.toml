@@ -1,6 +1,6 @@
 [package]
 name = "voltdock"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "VoltDock — Lightweight Windows desktop battery widget for 2.4GHz and Bluetooth wireless peripherals built with Rust and GPUI Kit"
 
@@ -31,6 +31,7 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

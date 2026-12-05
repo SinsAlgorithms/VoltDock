@@ -10,6 +10,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme, ThemeMode
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::battery_curve::{BatteryChemistry, VoltageUnit, compute_full_calibration_offset};
 use crate::config::{AppConfig, LanguagePreference, ThemePreference, sync_autostart_registry};
 use crate::manager::{
     PollCommand, PollStateTracker, filter_visible_devices, format_tray_tooltip,
@@ -22,20 +23,29 @@ use crate::platform_win::{
     open_folder_in_explorer, set_window_bounds, set_window_visible,
     set_window_visible_and_focus,
 };
+use crate::plugins::diff_wizard::{
+    DiffAnalysisResult, DiffSample, FieldCandidateKind, WEBHID_SNIFFER_JS, analyze_diff_samples,
+    candidate_level_mode, parse_webhid_capture,
+};
+use crate::plugins::probe_profiles::{AutoProbeOutcome, run_auto_fingerprint_probe};
+use crate::plugins::registry::sync_community_registry;
 use crate::plugins::runner::{LoadedPlugin, PluginLoadError, load_all_plugins};
 use crate::plugins::scanner::{
     ProbeRequest, ProbeResult, ScanSnapshot, ScannedBtDevice, ScannedHidCollection,
-    SupportStatus, build_bt_plugin_from_scan, build_hid_plugin_from_scan, delete_user_plugin,
-    extract_candidate_battery_offsets, run_device_scan, run_hid_probe, save_plugin_to_user_dir,
+    SupportStatus, build_bt_plugin_from_scan, build_hid_plugin_from_scan,
+    build_sanitized_diagnostic_bundle, delete_user_plugin, extract_candidate_battery_offsets,
+    run_device_scan, run_hid_probe, save_diagnostic_bundle, save_plugin_to_user_dir,
 };
-use crate::plugins::schema::HidProtocolMode;
+use crate::plugins::schema::{
+    ChecksumKind, HidProtocolMode, LevelExtractSpec, LevelMode, ValueFormat, format_hex_bytes,
+};
 use crate::ui::Palette;
 use crate::ui::device_card::{render_compact_chip, render_device_card};
 use crate::ui::scanner::{ScannerTab, render_scanner_panel};
 use crate::ui::settings::render_settings_panel;
 
 pub const CARD_WIDTH: f32 = 322.0;
-pub const SCANNER_WIDTH: f32 = 440.0;
+pub const SCANNER_WIDTH: f32 = 464.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct DemoOptions {
@@ -60,21 +70,33 @@ pub struct BatteryWidget {
     pub show_scanner: bool,
     pub scanner_tab: ScannerTab,
     pub scanner_vendor_only: bool,
+    pub scanner_wizard_mode: bool,
     pub scanning_devices: bool,
     pub probing_hid: bool,
+    pub auto_probing_hid: bool,
+    pub syncing_registry: bool,
     pub scan_snapshot: ScanSnapshot,
     pub selected_hid_col: Option<ScannedHidCollection>,
     pub probe_mode: HidProtocolMode,
     pub probe_xor_ff: bool,
+    pub probe_level_format: ValueFormat,
+    pub probe_level_mode: LevelMode,
+    pub probe_level_scale: u16,
+    pub probe_level_chem: BatteryChemistry,
     pub probe_result: Option<ProbeResult>,
+    pub auto_probe_outcome: Option<AutoProbeOutcome>,
+    pub diff_samples: Vec<DiffSample>,
+    pub diff_analysis: DiffAnalysisResult,
     pub scanner_kind: DeviceKind,
     pub scanner_status: Option<(bool, String)>,
+    pub expanded_calibrate_id: Option<String>,
     pub loaded_plugins: Vec<LoadedPlugin>,
     pub plugin_errors: Vec<PluginLoadError>,
     pub input_plugin_name: Entity<InputState>,
     pub input_probe_hex: Entity<InputState>,
     pub input_level_offset: Entity<InputState>,
     pub input_charging_offset: Entity<InputState>,
+    pub input_known_percent: Entity<InputState>,
     window_handle: AnyWindowHandle,
     hwnd: Option<isize>,
     anchor_x: AnchorX,
@@ -135,6 +157,9 @@ impl BatteryWidget {
         });
         let input_charging_offset = cx.new(|cx| {
             InputState::new(window, cx).placeholder(lang.pick("可选", "Opt"))
+        });
+        let input_known_percent = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(lang.pick("参考%", "Known%"))
         });
 
         let (loaded_plugins, plugin_errors) = load_all_plugins();
@@ -221,6 +246,7 @@ impl BatteryWidget {
                         last_seen: now,
                         approximate: false,
                         detail: Some(lang.pick("型号 0x0011", "Model 0x0011").into()),
+                        voltage_mv: None,
                     },
                     DeviceReading {
                         id: "mchose:v9_pro".into(),
@@ -236,6 +262,7 @@ impl BatteryWidget {
                         last_seen: now,
                         approximate: false,
                         detail: None,
+                        voltage_mv: None,
                     },
                     DeviceReading {
                         id: "gamesir:2106".into(),
@@ -251,6 +278,7 @@ impl BatteryWidget {
                         last_seen: now,
                         approximate: false,
                         detail: None,
+                        voltage_mv: None,
                     },
                     DeviceReading {
                         id: "bt:FCE806A6742F".into(),
@@ -266,6 +294,7 @@ impl BatteryWidget {
                         last_seen: now,
                         approximate: false,
                         detail: None,
+                        voltage_mv: None,
                     },
                 ],
                 diagnostics: vec![
@@ -350,21 +379,33 @@ impl BatteryWidget {
             show_scanner,
             scanner_tab: ScannerTab::Hid,
             scanner_vendor_only: true,
+            scanner_wizard_mode: false,
             scanning_devices: false,
             probing_hid: false,
+            auto_probing_hid: false,
+            syncing_registry: false,
             scan_snapshot,
             selected_hid_col,
             probe_mode: HidProtocolMode::FeatureReport,
             probe_xor_ff,
+            probe_level_format: ValueFormat::U8,
+            probe_level_mode: LevelMode::Percent,
+            probe_level_scale: 100,
+            probe_level_chem: BatteryChemistry::Auto,
             probe_result,
+            auto_probe_outcome: None,
+            diff_samples: Vec::new(),
+            diff_analysis: DiffAnalysisResult::default(),
             scanner_kind: DeviceKind::Mouse,
             scanner_status: None,
+            expanded_calibrate_id: None,
             loaded_plugins,
             plugin_errors,
             input_plugin_name,
             input_probe_hex,
             input_level_offset,
             input_charging_offset,
+            input_known_percent,
             window_handle,
             hwnd,
             anchor_x,
@@ -427,12 +468,21 @@ impl BatteryWidget {
         .min(max_work_w.max(280.0));
 
         let header_h = 42.0;
+        let cal_extra = if self
+            .expanded_calibrate_id
+            .as_ref()
+            .is_some_and(|cid| self.visible_devices().iter().any(|d| &d.id == cid && d.voltage_mv.is_some()))
+        {
+            32.0
+        } else {
+            0.0
+        };
         let list_h = if count == 0 {
             82.0
         } else {
             let max_cards = if self.show_scanner { 2 } else { 6 };
             let visible_cards = count.min(max_cards) as f32;
-            visible_cards * 64.0 + (visible_cards - 1.0).max(0.0) * 8.0 + 24.0
+            visible_cards * 64.0 + (visible_cards - 1.0).max(0.0) * 8.0 + 24.0 + cal_extra
         };
 
         let settings_h = if self.show_settings {
@@ -443,23 +493,30 @@ impl BatteryWidget {
 
         let scanner_h = if self.show_scanner {
             let status_extra = if self.scanner_status.is_some() { 28.0 } else { 0.0 };
+            let auto_extra = if self.auto_probe_outcome.is_some() { 42.0 } else { 0.0 };
             let tab_h = match self.scanner_tab {
                 ScannerTab::Hid => {
                     if self.selected_hid_col.is_some() {
-                        if self.probe_result.as_ref().is_some_and(|r| r.ok) {
-                            438.0
+                        if self.scanner_wizard_mode {
+                            if !self.diff_analysis.candidates.is_empty() {
+                                474.0
+                            } else {
+                                416.0
+                            }
+                        } else if self.probe_result.as_ref().is_some_and(|r| r.ok) {
+                            464.0
                         } else if self.probe_result.is_some() {
-                            374.0
+                            398.0
                         } else {
-                            346.0
+                            372.0
                         }
                     } else {
-                        222.0
+                        230.0
                     }
                 }
-                ScannerTab::Bluetooth | ScannerTab::Plugins => 304.0,
+                ScannerTab::Bluetooth | ScannerTab::Plugins => 316.0,
             };
-            tab_h + status_extra
+            tab_h + status_extra + auto_extra
         } else {
             0.0
         };
@@ -785,8 +842,293 @@ impl BatteryWidget {
         }
         self.selected_hid_col = Some(col);
         self.probe_result = None;
+        self.diff_samples.clear();
+        self.diff_analysis = DiffAnalysisResult::default();
         self.scanner_status = None;
         self.schedule_window_resize(window, cx, true);
+        cx.notify();
+    }
+
+    pub fn set_scanner_wizard_mode(
+        &mut self,
+        wizard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scanner_wizard_mode = wizard;
+        self.schedule_window_resize(window, cx, true);
+        cx.notify();
+    }
+
+    pub fn trigger_auto_probe_group(
+        &mut self,
+        vid: u16,
+        pid: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(grp) = self
+            .scan_snapshot
+            .hid_groups
+            .iter()
+            .find(|g| g.vid == vid && g.pid == pid)
+            .cloned()
+        else {
+            return;
+        };
+        self.auto_probing_hid = true;
+        self.scanner_status = None;
+        let lang = self.config.language;
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { run_auto_fingerprint_probe(&grp.collections, lang) })
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    view.auto_probing_hid = false;
+                    if let Some(col) = outcome.collection.clone() {
+                        view.selected_hid_col = Some(col);
+                    }
+                    if outcome.matched {
+                        if let Some(ref spec) = outcome.suggested_spec {
+                            view.input_plugin_name.update(cx, |st, cx| {
+                                st.set_value(spec.name.clone(), window, cx);
+                            });
+                            if let Some(ref proto) = spec.protocol {
+                                view.probe_mode = proto.mode;
+                                view.input_probe_hex.update(cx, |st, cx| {
+                                    st.set_value(proto.request_hex.clone(), window, cx);
+                                });
+                            }
+                        }
+                    } else if !outcome.decoded_hex.is_empty()
+                        && let Ok(bytes) = crate::plugins::schema::parse_hex_bytes(&outcome.decoded_hex)
+                    {
+                        view.scanner_wizard_mode = true;
+                        view.diff_samples.push(DiffSample {
+                            bytes,
+                            is_charging: false,
+                            known_percent: None,
+                        });
+                        view.diff_analysis =
+                            analyze_diff_samples(&view.diff_samples, view.config.language);
+                    }
+                    view.auto_probe_outcome = Some(outcome);
+                    view.schedule_window_resize(window, cx, true);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn save_auto_matched_plugin(&mut self, cx: &mut Context<Self>) {
+        let lang = self.config.language;
+        let Some(spec) = self
+            .auto_probe_outcome
+            .as_ref()
+            .and_then(|o| o.suggested_spec.clone())
+        else {
+            return;
+        };
+        match save_plugin_to_user_dir(&spec) {
+            Ok(path) => {
+                self.reload_all_plugins_now(cx);
+                let _ = self.poll_cmd_tx.send(PollCommand::ReloadPlugins);
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("plugin.json");
+                self.scanner_status = Some((
+                    false,
+                    if lang.is_en() {
+                        format!("Saved {fname} and enabled live polling")
+                    } else {
+                        format!("已保存 {fname} 并立即启用轮询")
+                    },
+                ));
+            }
+            Err(e) => {
+                self.scanner_status = Some((true, format!("Save failed: {e}")));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_probe_value_preset(
+        &mut self,
+        mode: LevelMode,
+        format: ValueFormat,
+        scale_max: u16,
+        cx: &mut Context<Self>,
+    ) {
+        self.probe_level_mode = mode;
+        self.probe_level_format = format;
+        self.probe_level_scale = scale_max;
+        cx.notify();
+    }
+
+    pub fn capture_diff_snapshot(&mut self, is_charging: bool, cx: &mut Context<Self>) {
+        let Some(col) = self.selected_hid_col.clone() else {
+            return;
+        };
+        let request_hex = self.input_probe_hex.read(cx).value().to_string();
+        let known_pct = self
+            .input_known_percent
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|&p| p <= 100);
+        let req = ProbeRequest {
+            collection: col,
+            mode: self.probe_mode,
+            request_hex,
+            xor_ff: self.probe_xor_ff,
+            timeout_ms: 800,
+            language: self.config.language,
+        };
+        self.probing_hid = true;
+        self.scanner_status = None;
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { run_hid_probe(&req) })
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    view.probing_hid = false;
+                    if res.ok && !res.decoded_bytes.is_empty() {
+                        view.diff_samples.push(DiffSample {
+                            bytes: res.decoded_bytes.clone(),
+                            is_charging,
+                            known_percent: known_pct,
+                        });
+                        view.diff_analysis =
+                            analyze_diff_samples(&view.diff_samples, view.config.language);
+                    }
+                    view.probe_result = Some(res);
+                    view.schedule_window_resize(window, cx, true);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn clear_diff_samples(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_samples.clear();
+        self.diff_analysis = DiffAnalysisResult::default();
+        self.schedule_window_resize(window, cx, true);
+        cx.notify();
+    }
+
+    pub fn apply_diff_candidate(
+        &mut self,
+        cand_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(c) = self.diff_analysis.candidates.get(cand_idx).cloned() else {
+            return;
+        };
+        match c.kind {
+            FieldCandidateKind::Charging => {
+                self.input_charging_offset.update(cx, |st, cx| {
+                    st.set_value(c.offset.to_string(), window, cx);
+                });
+            }
+            FieldCandidateKind::Percent | FieldCandidateKind::Voltage => {
+                self.probe_level_mode = candidate_level_mode(&c);
+                self.probe_level_format = c.format;
+                self.probe_level_scale = c.scale_max;
+                self.probe_level_chem = c.chemistry;
+                self.input_level_offset.update(cx, |st, cx| {
+                    st.set_value(c.offset.to_string(), window, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn copy_webhid_sniffer_script(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(WEBHID_SNIFFER_JS.to_string()));
+        let lang = self.config.language;
+        self.scanner_status = Some((
+            false,
+            lang.pick(
+                "已复制 WebHID 抓包脚本！在 Chrome 网页驱动按 F12 粘贴到 Console 后点「粘贴导入」",
+                "WebHID script copied! Paste in Chrome DevTools Console, then click Paste Import",
+            )
+            .into(),
+        ));
+        cx.notify();
+    }
+
+    pub fn import_webhid_from_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        match parse_webhid_capture(&text) {
+            Ok(cap) => {
+                self.probe_mode = cap.mode;
+                if !cap.request_hex.is_empty() {
+                    self.input_probe_hex.update(cx, |st, cx| {
+                        st.set_value(cap.request_hex.clone(), window, cx);
+                    });
+                }
+                let count = cap.responses.len();
+                for bytes in cap.responses {
+                    self.diff_samples.push(DiffSample {
+                        bytes,
+                        is_charging: false,
+                        known_percent: None,
+                    });
+                }
+                if !self.diff_samples.is_empty() {
+                    self.diff_analysis = analyze_diff_samples(&self.diff_samples, lang);
+                    if let Some(last) = self.diff_samples.last() {
+                        let hex = format_hex_bytes(&last.bytes);
+                        self.probe_result = Some(ProbeResult {
+                            ok: true,
+                            raw_hex: hex.clone(),
+                            decoded_hex: hex,
+                            decoded_bytes: last.bytes.clone(),
+                            candidate_offsets: extract_candidate_battery_offsets(&last.bytes),
+                            message: if lang.is_en() {
+                                format!("Imported {count} WebHID frame(s)")
+                            } else {
+                                format!("已导入 {count} 帧 WebHID 抓包数据")
+                            },
+                        });
+                    }
+                }
+                self.scanner_wizard_mode = true;
+                self.scanner_status = Some((
+                    false,
+                    if lang.is_en() {
+                        format!("Imported WebHID request + {count} response(s)")
+                    } else {
+                        format!("已导入 WebHID 指令与 {count} 帧响应")
+                    },
+                ));
+                self.schedule_window_resize(window, cx, true);
+            }
+            Err(e) => {
+                self.scanner_status = Some((true, e.to_string()));
+            }
+        }
         cx.notify();
     }
 
@@ -907,7 +1249,26 @@ impl BatteryWidget {
             .as_ref()
             .filter(|r| r.ok)
             .map(|r| r.decoded_bytes.as_slice())
+            .or_else(|| self.diff_samples.last().map(|s| s.bytes.as_slice()))
             .unwrap_or(&[]);
+
+        let checksum = if col.usage_page == 0xFF02
+            && (req_hex.trim().starts_with("08 04") || req_hex.trim().starts_with("08 03"))
+        {
+            ChecksumKind::CompX55
+        } else {
+            ChecksumKind::None
+        };
+
+        let level = LevelExtractSpec {
+            offset: level_offset,
+            format: self.probe_level_format,
+            mode: self.probe_level_mode,
+            scale_max: self.probe_level_scale,
+            voltage_unit: VoltageUnit::Auto,
+            chemistry: self.probe_level_chem,
+            ..Default::default()
+        };
 
         let spec = build_hid_plugin_from_scan(
             &col,
@@ -916,7 +1277,8 @@ impl BatteryWidget {
             self.probe_mode,
             req_hex,
             self.probe_xor_ff,
-            level_offset,
+            checksum,
+            level,
             charging_offset,
             sample,
         );
@@ -1022,6 +1384,114 @@ impl BatteryWidget {
         cx.notify();
     }
 
+    pub fn trigger_sync_registry(&mut self, cx: &mut Context<Self>) {
+        if self.syncing_registry {
+            return;
+        }
+        self.syncing_registry = true;
+        self.scanner_status = None;
+        let url = self.config.registry_url.clone();
+        let lang = self.config.language;
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { sync_community_registry(&url) })
+                .await;
+            let _ = cx.update_window(window_handle, |_, _, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    view.syncing_registry = false;
+                    match res {
+                        Ok(sum) => {
+                            view.reload_all_plugins_now(cx);
+                            view.scanner_status = Some((
+                                false,
+                                if lang.is_en() {
+                                    format!(
+                                        "Synced {} community rules ({})",
+                                        sum.count, sum.updated_at
+                                    )
+                                } else {
+                                    format!(
+                                        "已同步 {} 款社区设备规则 ({})",
+                                        sum.count, sum.updated_at
+                                    )
+                                },
+                            ));
+                        }
+                        Err(e) => {
+                            view.scanner_status = Some((
+                                true,
+                                if lang.is_en() {
+                                    format!("Registry sync failed: {e}")
+                                } else {
+                                    format!("同步社区库失败: {e}")
+                                },
+                            ));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn export_sanitized_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let lang = self.config.language;
+        let mut logs = Vec::new();
+        if let Some(ref outcome) = self.auto_probe_outcome {
+            logs.extend(outcome.logs.iter().cloned());
+            if !outcome.decoded_hex.is_empty() {
+                logs.push(format!("auto_probe_decoded: {}", outcome.decoded_hex));
+            }
+        }
+        if let Some(ref pr) = self.probe_result
+            && !pr.decoded_hex.is_empty()
+        {
+            logs.push(format!("probe_decoded: {}", pr.decoded_hex));
+        }
+        let content = build_sanitized_diagnostic_bundle(
+            &self.scan_snapshot,
+            self.selected_hid_col.as_ref(),
+            &logs,
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
+        let hint = self
+            .selected_hid_col
+            .as_ref()
+            .map(|c| format!("{:04x}-{:04x}", c.vid, c.pid))
+            .unwrap_or_else(|| "scan".to_string());
+        match save_diagnostic_bundle(&content, &hint) {
+            Ok(path) => {
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("diag.md");
+                self.scanner_status = Some((
+                    false,
+                    if lang.is_en() {
+                        format!("Copied & saved sanitized diag: {fname}")
+                    } else {
+                        format!("已复制脱敏诊断包并保存: {fname}")
+                    },
+                ));
+            }
+            Err(e) => {
+                self.scanner_status = Some((
+                    false,
+                    if lang.is_en() {
+                        format!("Copied to clipboard (save skipped: {e})")
+                    } else {
+                        format!("已复制到剪贴板（写入文件失败: {e}）")
+                    },
+                ));
+            }
+        }
+        cx.notify();
+    }
+
     pub fn hide_to_tray(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.sync_window_position(window);
         self.visible = false;
@@ -1108,6 +1578,69 @@ impl BatteryWidget {
         self.config.language = lang;
         self.save_config_if_persistent();
         self.sync_tray();
+        cx.notify();
+    }
+
+    pub fn toggle_device_calibration(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.expanded_calibrate_id.as_deref() == Some(&id) {
+            self.expanded_calibrate_id = None;
+        } else {
+            self.expanded_calibrate_id = Some(id);
+        }
+        self.schedule_window_resize(window, cx, true);
+        cx.notify();
+    }
+
+    fn push_calibrations_to_poller(&self) {
+        let _ = self
+            .poll_cmd_tx
+            .send(PollCommand::UpdateCalibrations(self.config.voltage_calibrations.clone()));
+        let _ = self.poll_cmd_tx.send(PollCommand::PollNow);
+    }
+
+    pub fn cycle_device_chemistry(&mut self, id: String, cx: &mut Context<Self>) {
+        let entry = self.config.voltage_calibrations.entry(id).or_default();
+        entry.chemistry = entry.chemistry.next_user_choice();
+        self.save_config_if_persistent();
+        self.push_calibrations_to_poller();
+        cx.notify();
+    }
+
+    pub fn calibrate_device_full(
+        &mut self,
+        id: String,
+        current_mv: u16,
+        is_charging: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if current_mv == 0 {
+            return;
+        }
+        let entry = self.config.voltage_calibrations.entry(id).or_default();
+        let chem = entry.chemistry;
+        entry.offset_mv = compute_full_calibration_offset(current_mv, chem, is_charging);
+        if chem == BatteryChemistry::Auto {
+            // Lock onto inferred chemistry when calibrating full
+            if let Some(inferred) =
+                crate::battery_curve::infer_chemistry(current_mv, is_charging, entry.observed_max_mv)
+            {
+                entry.chemistry = inferred;
+            }
+        }
+        self.save_config_if_persistent();
+        self.push_calibrations_to_poller();
+        cx.notify();
+    }
+
+    pub fn reset_device_calibration(&mut self, id: String, cx: &mut Context<Self>) {
+        self.config.voltage_calibrations.remove(&id);
+        self.save_config_if_persistent();
+        self.push_calibrations_to_poller();
         cx.notify();
     }
 
@@ -1677,17 +2210,32 @@ impl Render for BatteryWidget {
                                 }),
                         )
                     })
-                    .children(visible.into_iter().enumerate().map(|(i, dev)| {
-                        let name = self.config.resolve_name(&dev.id, &dev.name).to_string();
-                        render_device_card(
-                            i,
-                            dev,
-                            name,
-                            self.config.low_battery_threshold,
-                            lang,
-                            &palette,
-                        )
-                    })),
+                    .children({
+                        let mut cards = Vec::with_capacity(visible.len());
+                        for (i, dev) in visible.into_iter().enumerate() {
+                            let name = self.config.resolve_name(&dev.id, &dev.name).to_string();
+                            let cal_expanded =
+                                self.expanded_calibrate_id.as_deref() == Some(&dev.id);
+                            let cal_chem = self
+                                .config
+                                .voltage_calibrations
+                                .get(&dev.id)
+                                .map(|c| c.chemistry)
+                                .unwrap_or(BatteryChemistry::Auto);
+                            cards.push(render_device_card(
+                                i,
+                                dev,
+                                name,
+                                self.config.low_battery_threshold,
+                                cal_expanded,
+                                cal_chem,
+                                lang,
+                                &palette,
+                                cx,
+                            ));
+                        }
+                        cards
+                    }),
             )
             // Collapsible Settings & Diagnostics Drawer
             .when(self.show_settings, |this| {

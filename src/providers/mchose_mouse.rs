@@ -340,6 +340,7 @@ impl BatteryProvider for MchoseMouseProvider {
                         last_seen: Local::now(),
                         approximate: false,
                         detail: None,
+                        voltage_mv: None,
                     });
                 } else {
                     readings.push(DeviceReading {
@@ -356,6 +357,7 @@ impl BatteryProvider for MchoseMouseProvider {
                         last_seen: Local::now(),
                         approximate: false,
                         detail: Some("接收器在线，鼠标未连接/休眠".to_string()),
+                        voltage_mv: None,
                     });
                 }
                 continue;
@@ -394,6 +396,7 @@ impl BatteryProvider for MchoseMouseProvider {
                         last_seen: Local::now(),
                         approximate: false,
                         detail: None,
+                        voltage_mv: None,
                     });
                 } else {
                     readings.push(DeviceReading {
@@ -410,6 +413,7 @@ impl BatteryProvider for MchoseMouseProvider {
                         last_seen: Local::now(),
                         approximate: false,
                         detail: Some("接收器在线，鼠标未连接/休眠".to_string()),
+                        voltage_mv: None,
                     });
                 }
                 continue;
@@ -472,6 +476,7 @@ impl BatteryProvider for MchoseMouseProvider {
                     last_seen: Local::now(),
                     approximate: false,
                     detail: Some(format!("型号 0x{:04X}", st.model)),
+                    voltage_mv: None,
                 });
             } else {
                 diag.push(format!(
@@ -491,6 +496,7 @@ impl BatteryProvider for MchoseMouseProvider {
                     last_seen: Local::now(),
                     approximate: false,
                     detail: Some("接收器在线，鼠标未连接/休眠".to_string()),
+                    voltage_mv: None,
                 });
             }
         }

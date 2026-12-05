@@ -714,6 +714,7 @@ mod win {
                 last_seen: Local::now(),
                 approximate: false,
                 detail,
+                voltage_mv: None,
             });
         }
         (readings, scan_items)

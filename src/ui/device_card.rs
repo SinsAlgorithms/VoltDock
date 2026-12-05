@@ -3,18 +3,24 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::battery_curve::BatteryChemistry;
 use crate::config::LanguagePreference;
 use crate::model::{DeviceReading, PowerState};
 use crate::ui::Palette;
+use crate::ui::widget::BatteryWidget;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_device_card(
     idx: usize,
     dev: &DeviceReading,
     display_name: String,
     low_threshold: u8,
+    cal_expanded: bool,
+    cal_chem: BatteryChemistry,
     lang: LanguagePreference,
     palette: &Palette,
-) -> impl IntoElement {
+    cx: &mut Context<BatteryWidget>,
+) -> impl IntoElement + use<> {
     let accent = palette.status_color(dev.battery_percent, dev.power_state);
     let inactive = dev.power_state.is_inactive();
     let is_charging = dev.power_state == PowerState::Charging;
@@ -54,6 +60,14 @@ pub fn render_device_card(
     }
     let status_text = status_parts.join(" · ");
     let bar_value = dev.battery_percent.unwrap_or(0) as f32;
+    let volt_label = dev.display_voltage();
+    let has_voltage = dev.voltage_mv.is_some() && !inactive;
+    let dev_id_toggle = dev.id.clone();
+    let dev_id_chem = dev.id.clone();
+    let dev_id_full = dev.id.clone();
+    let dev_id_reset = dev.id.clone();
+    let cur_mv = dev.voltage_mv.unwrap_or(0);
+    let is_chg_or_full = dev.power_state.is_charging_or_full();
 
     v_flex()
         .id(("dev-card", idx))
@@ -146,6 +160,47 @@ pub fn render_device_card(
                                         })
                                         .child(status_text),
                                 )
+                                .when_some(volt_label, |this, vstr| {
+                                    this.child(
+                                        div()
+                                            .px_1()
+                                            .py(px(0.5))
+                                            .rounded(px(3.5))
+                                            .bg(palette.pill_bg)
+                                            .text_size(px(9.5))
+                                            .text_color(palette.text_secondary)
+                                            .child(vstr),
+                                    )
+                                })
+                                .when(has_voltage, |this| {
+                                    this.child(
+                                        div()
+                                            .id(("cal-toggle", idx))
+                                            .cursor_pointer()
+                                            .px_1()
+                                            .py(px(0.5))
+                                            .rounded(px(3.5))
+                                            .bg(if cal_expanded {
+                                                palette.accent.opacity(0.22)
+                                            } else {
+                                                palette.pill_bg
+                                            })
+                                            .text_size(px(9.5))
+                                            .text_color(if cal_expanded {
+                                                palette.accent
+                                            } else {
+                                                palette.text_secondary
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.toggle_device_calibration(
+                                                    dev_id_toggle.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(lang.pick("校准", "Cal")),
+                                    )
+                                })
                                 .when(is_low, |this| {
                                     this.child(
                                         div()
@@ -184,6 +239,73 @@ pub fn render_device_card(
                         ),
                 ),
         )
+        .when(cal_expanded && has_voltage, |this| {
+            this.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .px_1()
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(palette.header_bg)
+                    .child(
+                        div()
+                            .id(("cal-chem", idx))
+                            .cursor_pointer()
+                            .px_1p5()
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(palette.pill_bg)
+                            .text_size(px(9.5))
+                            .text_color(palette.text_primary)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cycle_device_chemistry(dev_id_chem.clone(), cx);
+                            }))
+                            .child(cal_chem.label(lang)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(("cal-full", idx))
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(palette.emerald.opacity(0.18))
+                                    .text_size(px(9.5))
+                                    .text_color(palette.emerald)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.calibrate_device_full(
+                                            dev_id_full.clone(),
+                                            cur_mv,
+                                            is_chg_or_full,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(lang.pick("满电100%", "Full=100%")),
+                            )
+                            .child(
+                                div()
+                                    .id(("cal-reset", idx))
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(palette.pill_bg)
+                                    .text_size(px(9.5))
+                                    .text_color(palette.text_secondary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.reset_device_calibration(dev_id_reset.clone(), cx);
+                                    }))
+                                    .child(lang.pick("重置", "Reset")),
+                            ),
+                    ),
+            )
+        })
         // Bottom progress bar
         .child(
             Progress::new(("bat-prog", idx))

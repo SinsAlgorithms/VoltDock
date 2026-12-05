@@ -176,6 +176,7 @@ impl BatteryProvider for GameSirProvider {
                 last_seen: Local::now(),
                 approximate: false,
                 detail,
+                voltage_mv: None,
             });
         }
         readings

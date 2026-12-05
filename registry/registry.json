@@ -1,0 +1,446 @@
+{
+  "registry_version": 1,
+  "updated_at": "2026-12-05",
+  "plugins": [
+    {
+      "schema_version": 1,
+      "id": "reg-atk-f1-x1",
+      "name": "ATK F1 / X1 / A9 Wireless",
+      "brand": "ATK",
+      "kind": "Mouse",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x373B",
+        "pids": ["0x1013", "0x1014", "0x1015", "0x1016", "0x1017", "0x1018"],
+        "usage_page": "0xFF02",
+        "usage": "0x0002",
+        "min_output_len": 17
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x08",
+        "report_len": 17,
+        "request_hex": "08 04",
+        "checksum": "comp_x55",
+        "timeout_ms": 320,
+        "max_reads": 4,
+        "response_min_len": 10,
+        "response_match": [
+          { "offset": 0, "equals": "0x08" },
+          { "offset": 1, "equals": "0x04" }
+        ],
+        "level": { "offset": 6, "min_valid": 1, "max_valid": 100 },
+        "charging": { "offset": 7, "nonzero": true }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-vxe-r1-madr",
+      "name": "VXE R1 / MAD R Wireless",
+      "brand": "VXE",
+      "kind": "Mouse",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x373B",
+        "pids": ["0x1001", "0x1002", "0x1003", "0x1004", "0x100B", "0x100C"],
+        "usage_page": "0xFF02",
+        "usage": "0x0002",
+        "min_output_len": 17
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x08",
+        "report_len": 17,
+        "request_hex": "08 04",
+        "checksum": "comp_x55",
+        "timeout_ms": 320,
+        "max_reads": 4,
+        "response_min_len": 10,
+        "response_match": [
+          { "offset": 0, "equals": "0x08" },
+          { "offset": 1, "equals": "0x04" }
+        ],
+        "level": { "offset": 6, "min_valid": 1, "max_valid": 100 },
+        "charging": { "offset": 7, "nonzero": true }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-vgn-dragonfly",
+      "name": "VGN Dragonfly F1 / F2 Wireless",
+      "brand": "VGN",
+      "kind": "Mouse",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x3554",
+        "pids": ["0xF501", "0xF502", "0xF503", "0xF504"],
+        "usage_page": "0xFF02",
+        "usage": "0x0002",
+        "min_output_len": 17
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x08",
+        "report_len": 17,
+        "request_hex": "08 04",
+        "checksum": "comp_x55",
+        "timeout_ms": 320,
+        "max_reads": 4,
+        "response_min_len": 10,
+        "response_match": [
+          { "offset": 0, "equals": "0x08" },
+          { "offset": 1, "equals": "0x04" }
+        ],
+        "level": { "offset": 6, "min_valid": 1, "max_valid": 100 },
+        "charging": { "offset": 7, "nonzero": true }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-lamzu-wireless",
+      "name": "Lamzu Atlantis / Maya / Thorn",
+      "brand": "Lamzu",
+      "kind": "Mouse",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x373E",
+        "pids": ["0x0001", "0x0002", "0x0003", "0x0004", "0x0008", "0x0010"],
+        "usage_page": "0xFF02",
+        "usage": "0x0002",
+        "min_output_len": 17
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x08",
+        "report_len": 17,
+        "request_hex": "08 04",
+        "checksum": "comp_x55",
+        "timeout_ms": 320,
+        "max_reads": 4,
+        "response_min_len": 10,
+        "response_match": [
+          { "offset": 0, "equals": "0x08" },
+          { "offset": 1, "equals": "0x04" }
+        ],
+        "level": { "offset": 6, "min_valid": 1, "max_valid": 100 },
+        "charging": { "offset": 7, "nonzero": true }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-scyrox-v8",
+      "name": "Scyrox V8 / V6 Wireless",
+      "brand": "Scyrox",
+      "kind": "Mouse",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x373B",
+        "pids": ["0x1021", "0x1022", "0x1023"],
+        "usage_page": "0xFF02",
+        "usage": "0x0002",
+        "min_output_len": 17
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x08",
+        "report_len": 17,
+        "request_hex": "08 04",
+        "checksum": "comp_x55",
+        "timeout_ms": 320,
+        "max_reads": 4,
+        "response_min_len": 10,
+        "response_match": [
+          { "offset": 0, "equals": "0x08" },
+          { "offset": 1, "equals": "0x04" }
+        ],
+        "level": { "offset": 6, "min_valid": 1, "max_valid": 100 },
+        "charging": { "offset": 7, "nonzero": true }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-zaopin-z2",
+      "name": "Zaopin Z1 Pro / Z2 Wireless",
+      "brand": "Zaopin",
+      "kind": "Mouse",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x3554",
+        "pids": ["0xF510", "0xF511", "0xF512"],
+        "usage_page": "0xFF02",
+        "usage": "0x0002",
+        "min_output_len": 17
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x08",
+        "report_len": 17,
+        "request_hex": "08 04",
+        "checksum": "comp_x55",
+        "timeout_ms": 320,
+        "max_reads": 4,
+        "response_min_len": 10,
+        "response_match": [
+          { "offset": 0, "equals": "0x08" },
+          { "offset": 1, "equals": "0x04" }
+        ],
+        "level": { "offset": 6, "min_valid": 1, "max_valid": 100 },
+        "charging": { "offset": 7, "nonzero": true }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-darmoshark-m3",
+      "name": "Darmoshark M3 / N3 Wireless",
+      "brand": "Darmoshark",
+      "kind": "Mouse",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x3554",
+        "pids": ["0xF520", "0xF521", "0xF522"],
+        "usage_page": "0xFF02",
+        "usage": "0x0002",
+        "min_output_len": 17
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x08",
+        "report_len": 17,
+        "request_hex": "08 04",
+        "checksum": "comp_x55",
+        "timeout_ms": 320,
+        "max_reads": 4,
+        "response_min_len": 10,
+        "response_match": [
+          { "offset": 0, "equals": "0x08" },
+          { "offset": 1, "equals": "0x04" }
+        ],
+        "level": { "offset": 6, "min_valid": 1, "max_valid": 100 },
+        "charging": { "offset": 7, "nonzero": true }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-incott-g23",
+      "name": "Incott G23 / G24 Wireless",
+      "brand": "Incott",
+      "kind": "Mouse",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x3554",
+        "pids": ["0xF530", "0xF531"],
+        "usage_page": "0xFF02",
+        "usage": "0x0002",
+        "min_output_len": 17
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x08",
+        "report_len": 17,
+        "request_hex": "08 04",
+        "checksum": "comp_x55",
+        "timeout_ms": 320,
+        "max_reads": 4,
+        "response_min_len": 10,
+        "response_match": [
+          { "offset": 0, "equals": "0x08" },
+          { "offset": 1, "equals": "0x04" }
+        ],
+        "level": { "offset": 6, "min_valid": 1, "max_valid": 100 },
+        "charging": { "offset": 7, "nonzero": true }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-attack-shark-r3",
+      "name": "Attack Shark R3 / X3 / X11",
+      "brand": "Attack Shark",
+      "kind": "Mouse",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x1EA7",
+        "pids": ["0x0064", "0x0065", "0x0066"],
+        "usage_page": "0xFF01",
+        "min_output_len": 16
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x07",
+        "report_len": 64,
+        "request_hex": "07 03",
+        "timeout_ms": 320,
+        "max_reads": 4,
+        "response_min_len": 6,
+        "response_match": [
+          { "offset": 0, "equals": "0x07" },
+          { "offset": 1, "equals": "0x03" }
+        ],
+        "level": { "offset": 4, "min_valid": 1, "max_valid": 100 },
+        "charging": { "offset": 5, "nonzero": true }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-ajazz-aj159",
+      "name": "Ajazz AJ159 / AJ139 / AJ199",
+      "brand": "Ajazz",
+      "kind": "Mouse",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x248A",
+        "pids": ["0x8366", "0x8367", "0x8368"],
+        "usage_page": "0xFF01",
+        "min_output_len": 16
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x07",
+        "report_len": 64,
+        "request_hex": "07 03",
+        "timeout_ms": 320,
+        "max_reads": 4,
+        "response_min_len": 6,
+        "response_match": [
+          { "offset": 0, "equals": "0x07" },
+          { "offset": 1, "equals": "0x03" }
+        ],
+        "level": { "offset": 4, "min_valid": 1, "max_valid": 100 },
+        "charging": { "offset": 5, "nonzero": true }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-keychron-via",
+      "name": "Keychron Q/V/K Pro Wireless (VIA)",
+      "brand": "Keychron",
+      "kind": "Keyboard",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x3434",
+        "pids": ["0x0610", "0x0620", "0x0630", "0x0650", "0x0660", "0x0680"],
+        "usage_page": "0xFF60",
+        "usage": "0x0061",
+        "min_output_len": 32
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x00",
+        "report_len": 33,
+        "request_hex": "00 08 00 00",
+        "timeout_ms": 260,
+        "max_reads": 3,
+        "response_min_len": 5,
+        "response_match": [
+          { "offset": 1, "equals": "0x08" },
+          { "offset": 2, "equals": "0x00" }
+        ],
+        "level": { "offset": 4, "min_valid": 1, "max_valid": 100 }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-nuphy-via",
+      "name": "NuPhy Air75 V2 / Halo75 V2 (VIA)",
+      "brand": "NuPhy",
+      "kind": "Keyboard",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 60,
+      "transport": "hid",
+      "match": {
+        "vid": "0x19F5",
+        "pids": ["0x3245", "0x3246", "0x3247"],
+        "usage_page": "0xFF60",
+        "usage": "0x0061",
+        "min_output_len": 32
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x00",
+        "report_len": 33,
+        "request_hex": "00 08 00 00",
+        "timeout_ms": 260,
+        "max_reads": 3,
+        "response_min_len": 5,
+        "response_match": [
+          { "offset": 1, "equals": "0x08" },
+          { "offset": 2, "equals": "0x00" }
+        ],
+        "level": { "offset": 4, "min_valid": 1, "max_valid": 100 }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "reg-oem-compx-voltage-fallback",
+      "name": "CompX OEM Voltage Mouse (mV Mode)",
+      "brand": "CompX",
+      "kind": "Mouse",
+      "connection": "Dongle24G",
+      "enabled": true,
+      "priority": 50,
+      "transport": "hid",
+      "match": {
+        "vid": "0x3554",
+        "pids": ["0xF5F1", "0xF5F2"],
+        "usage_page": "0xFF02",
+        "usage": "0x0002",
+        "min_output_len": 17
+      },
+      "protocol": {
+        "mode": "output_input",
+        "report_id": "0x08",
+        "report_len": 17,
+        "request_hex": "08 04",
+        "checksum": "comp_x55",
+        "timeout_ms": 320,
+        "max_reads": 4,
+        "response_min_len": 10,
+        "response_match": [
+          { "offset": 0, "equals": "0x08" },
+          { "offset": 1, "equals": "0x04" }
+        ],
+        "level": {
+          "offset": 8,
+          "format": "u16_be",
+          "mode": "voltage",
+          "voltage_unit": "auto",
+          "chemistry": "li_po_1s"
+        },
+        "charging": { "offset": 7, "nonzero": true }
+      }
+    }
+  ]
+}

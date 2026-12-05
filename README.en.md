@@ -69,9 +69,12 @@ Monitor real-time battery level and charging status for **2.4GHz USB dongle / wi
 - **Connected-Only Filtering & Edge-Aware Auto Expansion**:
   - Powered-off or disconnected 2.4GHz receivers are hidden automatically so the window shrinks strictly to active devices (optionally enable **"Show recently sleeping devices"** in settings to keep cached readings for 30 minutes).
   - Anchors to the nearest screen work-area edge — expanding right when docked left, left when docked right, up when docked at the bottom, and down when docked at the top — never overlapping the taskbar or screen edges.
-- **JSON Plugin System + Visual Protocol Prober**:
-  - Add support for niche brands declaratively via `.json` plugin files (supports HID Feature reports, Interrupt IN/OUT, XOR masks, checksums, and custom BLE GATT UUIDs).
-  - Built-in **USB/HID & Bluetooth Scanner**: inspects local HID interface attributes (`VID`, `PID`, `MI`, `UsagePage`, `Usage`, report lengths) and paired Bluetooth devices, sends live test frames, highlights candidate battery byte offsets, and exports ready-to-use plugins in one click.
+- **JSON Plugin System + Smart Discovery Wizard**:
+  - Declaratively adapt niche peripherals via `.json` plugins (HID Feature/Output+Input/Passive, XOR masks, checksums, **16-bit raw voltage + non-linear discharge curves**, discrete steps, and custom BLE GATT UUIDs).
+  - **Universal Battery Chemistry & Calibration Engine**: Built-in non-linear curves (`1S LiPo`, `1S HV LiPo`, `1x AA`, `2x AA`, `2S LiPo`), median pulse-load smoothing, charging IR compensation, and inline card calibration (`Cal` -> chemistry selector + `Full=100%`).
+  - **Smart USB/HID & Bluetooth Scanner**: One-click **Auto Detect** for common OEM chipsets, an interactive **Wireless/Charging Diff Wizard**, **WebHID capture import**, and **sanitized diagnostic bundle export**.
+- **Community Device Registry**:
+  - Includes a curated `registry/registry.json` device database with one-click HTTPS sync in the Plugins tab so new peripherals can be supported without recompiling.
 - **Lightweight Tray Integration & Single-Instance Protection**:
   - Left-click the tray icon to toggle visibility; right-click for quick refresh, always-on-top, compact mode, scanner, or quit. Re-launching brings the existing window to the front, with optional user-level Windows startup registration.
 
@@ -86,8 +89,8 @@ Monitor real-time battery level and charging status for **2.4GHz USB dongle / wi
 | **GameSir Controllers** | Nova 2 Lite and Zikway/Sapjoy proprietary dongles (`0x3537` / `0xFF7A`, including `0xFF` charging detection) | 2.4GHz / Wired |
 | **Generic Bluetooth** | Bluetooth / BLE headsets, TWS earbuds, keyboards, mice, controllers, and phones reporting OS PnP or GATT `0x180F` battery | Bluetooth Classic / BLE |
 | **Gamepads** | Xbox (WGI / XInput 4-level fallback), Sony DualSense / DualShock 4, Switch Pro / Joy-Con, 8BitDo, FlyDigi | 2.4GHz / Bluetooth / Wired |
-| **More 2.4GHz Brands** | Logitech HID++ 2.0, Razer (90B Feature Report), SteelSeries, HyperX, Corsair, CompX ODM (VGN/ATK/Dragonfly/Aula, etc.), and standard HID Power (`0x0084`/`0x0085`) | 2.4GHz / Wired |
-| **Custom Plugins** | Support any niche HID or BLE GATT peripheral via user `.json` plugin configs | 2.4GHz / Bluetooth / Wired |
+| **More 2.4GHz Brands** | Logitech HID++ 1.0/2.0, Razer (90B Feature Report), SteelSeries, HyperX, Corsair, CompX ODM (VGN/ATK/Dragonfly/Aula/Lamzu/Scyrox), RongYuan/Yichip (Attack Shark/Ajazz), QMK/VIA keyboards, and standard HID Power (`0x0084`/`0x0085`) | 2.4GHz / Wired |
+| **Registry & Custom Plugins** | Built-in syncable Community Device Registry + user `.json` plugins (percentage, raw voltage curves, discrete steps, BLE GATT) | 2.4GHz / Bluetooth / Wired |
 
 ---
 
@@ -112,6 +115,15 @@ Download the prebuilt Windows x64 package (`.zip` archive or standalone `.exe`) 
 
 # Test a single custom plugin JSON file
 .\voltdock.exe --test-plugin "%APPDATA%\BatteryDisplay\plugins\my_device.json"
+
+# Auto-detect common OEM battery protocols on connected USB/HID devices
+.\voltdock.exe --auto-probe
+
+# Sync latest third-party rules from the online Community Registry
+.\voltdock.exe --sync-registry
+
+# Export a sanitized hardware diagnostic report (paths and full MACs stripped)
+.\voltdock.exe --export-diag
 
 # Preview UI with built-in demo data (card-dark / card-light / compact-single / compact / compact-light / settings / scanner; optional --lang zh|en)
 .\voltdock.exe --demo --lang en --demo-view card-dark
@@ -198,12 +210,14 @@ Key schema fields:
 ```text
 VoltDock/
 ├── docs/images/          # Showcase screenshots (with en/ English screenshots)
-├── plugins/examples/     # Custom device plugin templates (HID / BLE GATT)
+├── plugins/examples/     # Custom device plugin templates (HID / Voltage / BLE GATT)
+├── registry/             # Curated community third-party device registry (registry.json)
 ├── src/
-│   ├── plugins/          # Plugin JSON schema parser, generic runner & HID/BT scanner
+│   ├── plugins/          # Plugin schema, runner, auto-probe, diff wizard & registry sync
 │   ├── providers/        # Built-in device protocol providers (MCHOSE / GameSir / BT / Gamepads / 2.4G)
 │   ├── transport/        # Windows SetupAPI + Win32 Overlapped HID transport
-│   ├── ui/               # GPUI Kit UI (full card, adaptive compact bar, settings, scanner wizard)
+│   ├── ui/               # GPUI Kit UI (full card, adaptive compact bar, calibration, settings, scanner wizard)
+│   ├── battery_curve.rs  # Multi-chemistry non-linear voltage-to-percent & calibration engine
 │   ├── config.rs         # User config persistence, v1 migration & crash logging
 │   ├── manager.rs        # Background polling scheduler, channel dedup, sleep cache & low-battery alerts
 │   └── platform_win.rs   # System tray, single-instance wake-up & edge-aware window positioning

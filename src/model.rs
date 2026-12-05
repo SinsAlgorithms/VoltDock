@@ -156,6 +156,8 @@ pub struct DeviceReading {
     pub last_seen: DateTime<Local>,
     pub approximate: bool,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_mv: Option<u16>,
 }
 
 impl DeviceReading {
@@ -172,6 +174,10 @@ impl DeviceReading {
             Some(pct) => format!("{pct}%"),
             None => "--".to_string(),
         }
+    }
+
+    pub fn display_voltage(&self) -> Option<String> {
+        self.voltage_mv.map(|mv| format!("{:.2}V", mv as f32 / 1000.0))
     }
 }
 

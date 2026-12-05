@@ -126,6 +126,8 @@ pub fn classify_builtin_hid(d: &HidDeviceInfo) -> Option<&'static str> {
         _ => {
             if d.usage_page == 0xFF02 && d.usage == 0x0002 {
                 Some("CompX")
+            } else if d.usage_page == 0xFF60 && d.usage == 0x0061 {
+                Some("QMK/VIA")
             } else if matches!(d.usage_page, 0x0084 | 0x0085) {
                 Some("HID Battery")
             } else {
@@ -492,7 +494,8 @@ pub fn build_hid_plugin_from_scan(
     mode: HidProtocolMode,
     request_hex: String,
     xor_ff: bool,
-    level_offset: usize,
+    checksum: ChecksumKind,
+    level: LevelExtractSpec,
     charging_offset: Option<usize>,
     sample_decoded: &[u8],
 ) -> PluginSpec {
@@ -538,6 +541,14 @@ pub fn build_hid_plugin_from_scan(
         .ok()
         .and_then(|v| v.first().copied());
 
+    let min_level_bytes = match level.format {
+        crate::plugins::schema::ValueFormat::U8 => level.offset + 1,
+        crate::plugins::schema::ValueFormat::U16Le | crate::plugins::schema::ValueFormat::U16Be => {
+            level.offset + 2
+        }
+    };
+    let min_chg_bytes = charging_offset.map(|c| c + 1).unwrap_or(0);
+
     PluginSpec {
         schema_version: 1,
         id: base_id,
@@ -563,21 +574,18 @@ pub fn build_hid_plugin_from_scan(
             request_hex: request_hex.trim().to_string(),
             request_xor_mask: xor_ff.then_some(0xFF),
             request_xor_start: 1,
-            checksum: ChecksumKind::None,
+            checksum,
             delay_ms: 50,
             timeout_ms: 600,
             retries: 3,
             max_reads: 8,
             response_xor_mask: xor_ff.then_some(0xFF),
             response_xor_start: 1,
-            response_min_len: (level_offset + 1).max(2),
+            response_min_len: min_level_bytes.max(min_chg_bytes).max(2),
             response_match,
             response_ignore: Vec::new(),
             offline_match: Vec::new(),
-            level: LevelExtractSpec {
-                offset: level_offset,
-                ..Default::default()
-            },
+            level,
             charging: charging_offset.map(|offset| ChargingExtractSpec {
                 offset,
                 nonzero: true,
@@ -637,6 +645,125 @@ pub fn delete_user_plugin(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn mask_mac(mac: &str) -> String {
+    let hex_only: String = mac
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if hex_only.len() >= 6 {
+        let oui = &hex_only[..6];
+        format!("{}:{}:{}:**:**:**", &oui[0..2], &oui[2..4], &oui[4..6])
+    } else {
+        "**:**:**:**:**:**".to_string()
+    }
+}
+
+/// Builds a privacy-safe Markdown + JSON diagnostic bundle suitable for GitHub Issues.
+/// Omits raw Windows device paths, serial numbers, and unmasked Bluetooth MAC addresses.
+pub fn build_sanitized_diagnostic_bundle(
+    snap: &ScanSnapshot,
+    selected: Option<&ScannedHidCollection>,
+    probe_logs: &[String],
+) -> String {
+    let mut out = String::new();
+    out.push_str("# VoltDock Device Diagnostic Bundle\n\n");
+    out.push_str(&format!(
+        "- App Version: `{}`\n- Scanned At: `{}`\n\n",
+        env!("CARGO_PKG_VERSION"),
+        snap.scanned_at
+    ));
+
+    if let Some(sel) = selected {
+        out.push_str("## Selected HID Channel\n");
+        out.push_str(&format!(
+            "- VID: `{:04X}`, PID: `{:04X}`, MI: `{}`, UsagePage: `{:04X}`, Usage: `{:04X}`, In/Out/Feat: `{}/{}/{}`\n- Product: `{}`\n\n",
+            sel.vid,
+            sel.pid,
+            sel.interface_number
+                .map(|m| format!("{m:02X}"))
+                .unwrap_or_else(|| "--".to_string()),
+            sel.usage_page,
+            sel.usage,
+            sel.input_len,
+            sel.output_len,
+            sel.feature_len,
+            sel.product.trim()
+        ));
+    }
+
+    out.push_str("## USB HID Devices\n```json\n");
+    let hid_json: Vec<serde_json::Value> = snap
+        .hid_groups
+        .iter()
+        .map(|g| {
+            let cols: Vec<serde_json::Value> = g
+                .collections
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "mi": c.interface_number,
+                        "usage_page": format!("0x{:04X}", c.usage_page),
+                        "usage": format!("0x{:04X}", c.usage),
+                        "in": c.input_len,
+                        "out": c.output_len,
+                        "feat": c.feature_len,
+                        "vendor_channel": c.is_vendor_channel,
+                        "support": c.support.label_lang(LanguagePreference::En),
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "vid": format!("0x{:04X}", g.vid),
+                "pid": format!("0x{:04X}", g.pid),
+                "name": g.display_name,
+                "manufacturer": g.manufacturer,
+                "support": g.support.label_lang(LanguagePreference::En),
+                "collections": cols,
+            })
+        })
+        .collect();
+    out.push_str(&serde_json::to_string_pretty(&hid_json).unwrap_or_else(|_| "[]".into()));
+    out.push_str("\n```\n\n## Paired Bluetooth Devices (MAC Masked)\n```json\n");
+    let bt_json: Vec<serde_json::Value> = snap
+        .bt_devices
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "name": b.name,
+                "mac_oui": mask_mac(&b.mac),
+                "is_le": b.is_le,
+                "has_classic": b.has_classic,
+                "connected": b.connected,
+                "battery_percent": b.battery_percent,
+                "support": b.support.label_lang(LanguagePreference::En),
+            })
+        })
+        .collect();
+    out.push_str(&serde_json::to_string_pretty(&bt_json).unwrap_or_else(|_| "[]".into()));
+    out.push_str("\n```\n");
+
+    if !probe_logs.is_empty() {
+        out.push_str("\n## Probe Traces\n```text\n");
+        for line in probe_logs.iter().take(40) {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("```\n");
+    }
+    out
+}
+
+pub fn save_diagnostic_bundle(content: &str, hint: &str) -> Result<PathBuf> {
+    let dir = AppConfig::diagnostics_dir();
+    fs::create_dir_all(&dir)?;
+    let ts = Local::now().format("%Y%m%d-%H%M%S");
+    let clean_hint = sanitize_plugin_id(hint);
+    let path = dir.join(format!("diag-{clean_hint}-{ts}.md"));
+    fs::write(&path, content)?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,7 +792,11 @@ mod tests {
             HidProtocolMode::FeatureReport,
             "11 06".into(),
             true,
-            11,
+            ChecksumKind::None,
+            LevelExtractSpec {
+                offset: 11,
+                ..Default::default()
+            },
             Some(12),
             &[0x11, 0x06, 0x53, 0x52],
         );
@@ -682,5 +813,54 @@ mod tests {
         assert!(candidates.contains(&(1, 0x06)));
         assert!(candidates.contains(&(3, 0x4E)));
         assert!(candidates.contains(&(5, 100)));
+    }
+
+    #[test]
+    fn sanitized_diagnostic_bundle_masks_mac_and_omits_device_paths() {
+        let snap = ScanSnapshot {
+            hid_groups: vec![ScannedHidGroup {
+                vid: 0x3554,
+                pid: 0xF501,
+                display_name: "Test Mouse".into(),
+                manufacturer: "VGN".into(),
+                has_vendor_channel: true,
+                support: SupportStatus::Unmatched,
+                collections: vec![ScannedHidCollection {
+                    path: r"\\?\hid#vid_3554&pid_f501&mi_02#secret_serial".into(),
+                    vid: 0x3554,
+                    pid: 0xF501,
+                    usage_page: 0xFF02,
+                    usage: 0x0002,
+                    input_len: 17,
+                    output_len: 17,
+                    feature_len: 0,
+                    interface_number: Some(2),
+                    manufacturer: "VGN".into(),
+                    product: "Test Mouse".into(),
+                    is_vendor_channel: true,
+                    support: SupportStatus::Unmatched,
+                }],
+            }],
+            bt_devices: vec![ScannedBtDevice {
+                mac: "AABBCCDDEEFF".into(),
+                name: "Test BT".into(),
+                is_le: true,
+                has_classic: false,
+                connected: true,
+                kind: DeviceKind::Headset,
+                connection: ConnectionType::BluetoothLE,
+                battery_percent: None,
+                support: SupportStatus::Unmatched,
+            }],
+            scanned_at: "12:00:00".into(),
+        };
+        let bundle = build_sanitized_diagnostic_bundle(&snap, None, &["08 04 -> 08 04 ...".into()]);
+        assert!(bundle.contains("0x3554"));
+        assert!(bundle.contains("0xF501"));
+        assert!(bundle.contains("0xFF02"));
+        assert!(bundle.contains("AA:BB:CC:**:**:**"));
+        assert!(!bundle.contains(r"\\?\hid#"));
+        assert!(!bundle.contains("secret_serial"));
+        assert!(!bundle.contains("AABBCCDDEEFF"));
     }
 }
